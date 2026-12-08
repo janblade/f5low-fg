@@ -46,6 +46,8 @@ MAGICS = {
 # NVIDIA module content (the "nvidia" check): file names, and section / API names inside binary files
 RE_NV_NAME = re.compile(r"(^|/)(nvngx_[^/]*|nvngx\.[^/]*|sl\.[^/]*\.dll|sl\.xefg_[^/]*|xefg_slinterposer\.dll|nvapi64?\.dll|nvcuda\.dll)$", re.I)
 NV_BIN_MARKERS = (b".nv_fatb", b"nvFatbin", b"__nv_fatbin", b".nv.info")
+# Test knobs that only a `build.ps1 -TuningTests` build compiles in (F5LOW_TUNING_TESTS); a release DLL carries neither name.
+TUNING_KNOBS = (b"XEFG_CUDA_CORUN", b"XEFG_CUDA_MAXNREG")
 # DXBC: the signature, a 16-byte digest, then version 1.0 (the bare word is fine in docs)
 RE_DXBC = re.compile(b"DXBC.{16}" + re.escape(bytes.fromhex("01000000")), re.S)
 
@@ -216,6 +218,9 @@ def audit_dll(path, own_blobs=None):
     for m in NV_BIN_MARKERS:
         if m in data:
             found.append(f"NVIDIA {m.decode()} (fatbin section / API name)")
+    for m in TUNING_KNOBS:
+        if m in data:
+            found.append(f"{m.decode()}: a build.ps1 -TuningTests build, not a release")
     # A compressed payload (an embedded pack is LZMS, which hides every signature) reads as noise: code and data
     # sections stay well under 7.5 bits per byte in 64 KB windows.
     win = 64 * 1024

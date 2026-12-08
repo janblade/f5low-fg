@@ -876,6 +876,24 @@ private:
             (*cubins)[key] = out;
         return true;
     }
+    // The sum of the numbers that stand right before `word` in a compiler info log (the driver writes "used 64 registers, used 1 barriers,
+    // 1120 stack, 25216 bytes smem, 1152 bytes cmem[0], 0 bytes lmem"; ptxas writes "0 bytes stack frame, 8 bytes spill stores").
+    static unsigned LogNumberBefore(const char* log, const char* word)
+    {
+        unsigned sum = 0;
+        for (const char* p = strstr(log, word); p; p = strstr(p + 1, word))
+        {
+            const char* d = p;
+            while (d > log && d[-1] == ' ')
+                --d;
+            const char* e = d;
+            while (d > log && d[-1] >= '0' && d[-1] <= '9')
+                --d;
+            if (d < e)
+                sum += static_cast<unsigned>(strtoul(d, nullptr, 10));
+        }
+        return sum;
+    }
     bool CompileCubin(const std::vector<uint8_t>& ptx, const std::string& name, std::vector<uint8_t>& out)
     {
         static char log[16384], info[16384];
@@ -885,7 +903,7 @@ private:
                          reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(info))), reinterpret_cast<void*>(1) };
         void* st = nullptr;
         CUresult r;
-        if ((r = cu.LinkCreate(printRegs ? 5 : 2, opts, vals, &st)))
+        if ((r = cu.LinkCreate(5, opts, vals, &st)))
             return Fail(name + ": cuLinkCreate " + cu.Err(r));
         void* bin = nullptr;
         size_t size = 0;
@@ -897,6 +915,11 @@ private:
         if (printRegs)
             if (const char* u = strstr(info, "used "))
                 printf("  %-28s %.*s\n", name.c_str(), static_cast<int>(strcspn(u, "\r\n")), u);
+        // Registers are capped in some kernels (.maxnreg in the generated PTX, measured against one compiler): a driver whose compiler
+        // then spills to local memory makes that kernel slower, with the same results. Say so in the log, once per kernel.
+        if (!r)
+            if (const unsigned spill = LogNumberBefore(info, " stack") + LogNumberBefore(info, "bytes lmem") + LogNumberBefore(info, "bytes spill stores"))
+                KLog("%s: %u registers, %u bytes spilled to local memory (slower than measured, same bytes)", name.c_str(), LogNumberBefore(info, "registers"), spill);
         cu.LinkDestroy(st);
         return r == 0 || Fail(name + ": cuLink " + cu.Err(r) + " " + log);
     }
@@ -962,7 +985,7 @@ private:
     {
         const char* target = ".target sm_75";
         const size_t t = ptx.find(target);
-        const size_t e = ptx.find("\n) .reqntid");
+        const size_t e = ptx.find("\n) ");    // the parameter list's end; the kernel directives (.maxnreg, .reqntid) follow on that line
         if (t == std::string::npos || e == std::string::npos)
             return false;
         // which handle registers hold the point (+40) texture, and of which slot
@@ -1278,16 +1301,33 @@ private:
                     const size_t eq = caps.find('=', at);
                     if (eq == std::string::npos)
                         break;
-                    const size_t slash = k.file.find_last_of('/');
-                    const std::string base = slash == std::string::npos ? k.file : k.file.substr(slash + 1);
-                    if (base.compare(0, eq - at, caps, at, eq - at))
+                    const size_t end = caps.find(',', eq);
+                    unsigned long n = 0;
+                    if (k.file.compare(0, eq - at, caps, at, eq - at))    // k.file is the manifest's file name, e.g. k20_conv_enc16.ptx
                         continue;
-                    const std::string ins = ".maxnreg " + std::to_string(atoi(caps.c_str() + eq + 1)) + " ", key = ".reqntid";
-                    if (auto it = std::search(ptx.begin(), ptx.end(), key.begin(), key.end()); it != ptx.end())
+                    if (!KnobNumber(caps.substr(eq + 1, (end == std::string::npos ? caps.size() : end) - eq - 1), 1, 255, n))
                     {
-                        ptx.insert(it, ins.begin(), ins.end());
-                        KLog("XEFG_CUDA_MAXNREG: %s %s", base.c_str(), ins.c_str());
+                        KLog("XEFG_CUDA_MAXNREG: %s gets no limit, the value is not 1..255", k.file.c_str());
+                        continue;
                     }
+                    // a kernel that already carries a limit gets it replaced; one match per file is enough
+                    const std::string ins = ".maxnreg " + std::to_string(n) + " ", key = ".reqntid", had = ".maxnreg ";
+                    const auto it = std::search(ptx.begin(), ptx.end(), key.begin(), key.end());
+                    if (it == ptx.end())
+                    {
+                        KLog("XEFG_CUDA_MAXNREG: %s has no .reqntid, no limit set", k.file.c_str());
+                        break;
+                    }
+                    if (const auto old = std::search(ptx.begin(), it, had.begin(), had.end()); old != it)
+                    {
+                        auto oe = old + static_cast<std::ptrdiff_t>(had.size());
+                        while (oe != it && *oe != ' ')
+                            ++oe;
+                        ptx.erase(old, oe == it ? it : oe + 1);
+                    }
+                    ptx.insert(std::search(ptx.begin(), ptx.end(), key.begin(), key.end()), ins.begin(), ins.end());
+                    KLog("XEFG_CUDA_MAXNREG: %s %s", k.file.c_str(), ins.c_str());
+                    break;
                 }
 #endif
             if (!Cubin(ptx, k.file, bin))
