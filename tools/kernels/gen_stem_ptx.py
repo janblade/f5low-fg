@@ -51,7 +51,8 @@ w("    .param .u64 p_desc,")
 for s in ("s0", "s1", "s2", "s3") + (("s4",) if B else ()) + ("s32",):
     w(f"    .param .align 16 .b8 p_{s}[48],")
 w("    .param .align 16 .b8 p_cb0[48]")
-w(") .reqntid 8, 8, 1")
+# Register limit for stem b: the sm_120 compile takes 246 registers without it (19 -> 12 us at 1440p); older GPUs need 90 to 94 and do not change.
+w(") " + (".maxnreg 96 " if B else "") + ".reqntid 8, 8, 1")
 w("{")
 w(f"    .shared .align 16 .b32 ws[{NP * 4}];")
 w("    .reg .pred %p, %pz, %pa, %pb, %pc, %pd;")

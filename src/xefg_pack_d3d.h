@@ -1271,6 +1271,25 @@ private:
                 return Fail(k.file + ": cannot rewrite its texture sampling for independent mode");
             std::vector<uint8_t> ptx(s.begin(), s.end());
             ptx.push_back(0);
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_MAXNREG="<ptx file prefix>=<registers>,...": a .maxnreg in that kernel's PTX (register sweep)
+            if (const std::string caps = TestEnv("XEFG_CUDA_MAXNREG"); !caps.empty())
+                for (size_t at = 0; at < caps.size(); at = caps.find(',', at) == std::string::npos ? caps.size() : caps.find(',', at) + 1)
+                {
+                    const size_t eq = caps.find('=', at);
+                    if (eq == std::string::npos)
+                        break;
+                    const size_t slash = k.file.find_last_of('/');
+                    const std::string base = slash == std::string::npos ? k.file : k.file.substr(slash + 1);
+                    if (base.compare(0, eq - at, caps, at, eq - at))
+                        continue;
+                    const std::string ins = ".maxnreg " + std::to_string(atoi(caps.c_str() + eq + 1)) + " ", key = ".reqntid";
+                    if (auto it = std::search(ptx.begin(), ptx.end(), key.begin(), key.end()); it != ptx.end())
+                    {
+                        ptx.insert(it, ins.begin(), ins.end());
+                        KLog("XEFG_CUDA_MAXNREG: %s %s", base.c_str(), ins.c_str());
+                    }
+                }
+#endif
             if (!Cubin(ptx, k.file, bin))
                 return false;
             void* h = nullptr;
