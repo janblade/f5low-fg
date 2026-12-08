@@ -85,7 +85,9 @@ w(".visible .entry dxil_main(")
 w("    .param .u64 p_desc,")
 for s in ("s0", "s1", "s2", "s3", "s4", "s32", "cb0"):
     w(f"    .param .align 16 .b8 p_{s}[48]" + ("," if s != "cb0" else ""))
-w(f") .reqntid {NT}, 1, 1")
+# Register limit: more blocks per SM (16: 2 -> 4, 32: 2 -> 4), no spills on sm_86, sm_89 and sm_120. The 64-channel one gained nothing; the sm_75 kernels were slower with one.
+SM80_REGS = {16: 64, 32: 128}
+w(") " + (f".maxnreg {SM80_REGS[a.cin]} " if a.sm == 80 and a.cin in SM80_REGS else "") + f".reqntid {NT}, 1, 1")
 w("{")
 w(f"    .shared .align 16 .b8 fz[{NF * C}];")
 w("    .reg .pred %p, %pa, %pb, %pc, %pd, %pt, %pq;")

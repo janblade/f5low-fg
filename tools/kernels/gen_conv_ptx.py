@@ -52,6 +52,9 @@ SM75_NT = {"enc128": 128}
 SM80_ZS = {"c128": 2}     # measured on a 5070 Ti: k24 0.053 -> 0.032 ms at 1080p, 1440p, level at 4K (enc128 / c64 / c128 x4 splits were slower at 4K there); only measured on 70 SMs, a small part may gain less
 SM80_NG = {}
 SM80_NT = {}
+# Register limit (.maxnreg): enc16 wants 129 registers, one too many for two 256-thread blocks per SM (5070 Ti: 42 -> 27 us at 1440p). No spills on
+# sm_86, sm_89 and sm_120 at 128. The sm_75 kernels already fit; a limit made them slower.
+SM80_REGS = {"enc16": 128, "enc32": 128}
 ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--layer", required=True, choices=sorted(LAYERS))
@@ -119,7 +122,7 @@ w(".visible .entry dxil_main(")
 w("    .param .u64 p_desc,")
 for s in ("s0", "s1", "s2", "s3", "s32"):
     w(f"    .param .align 16 .b8 p_{s}[48]" + ("," if s != "s32" else ""))
-w(f") .reqntid {NT}, 1, 1")
+w(f") " + (f".maxnreg {SM80_REGS[a.layer]} " if a.sm == 80 and a.layer in SM80_REGS else "") + f".reqntid {NT}, 1, 1")
 w("{")
 w(f"    .shared .align 16 .b8 st[{NS * CIN}];")
 if WSH:

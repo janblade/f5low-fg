@@ -58,7 +58,8 @@ w("    .param .u64 p_desc,")
 for s in ("s0", "s1", "s2", "s3", "s32"):
     w(f"    .param .align 16 .b8 p_{s}[48],")
 w("    .param .align 16 .b8 p_cb0[48]")
-w(") .reqntid 8, 8, 1")
+# Register limit for a112: without it the sm_75, sm_86 and sm_89 compiles take 255 registers and still spill; at 80 none of them spills (nor sm_120).
+w(") " + (".maxnreg 80 " if a.shape == "a112" else "") + ".reqntid 8, 8, 1")
 w("{")
 w(f"    .shared .align 16 .b32 ws[{PASSES * NP * 4}];")
 w("    .reg .pred %p, %pz, %pa, %pb, %pc;")
