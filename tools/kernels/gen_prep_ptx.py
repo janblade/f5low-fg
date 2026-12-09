@@ -22,7 +22,7 @@
 #   level 2 = clamp(trunc(sum / 256 - 128), -128, 127) per frame -> int8 pair at (2 bx + lx, 2 by + ly) of slot 32.
 # Every ordering above matters: the results are bit-exact against the module this replaces.
 #
-# FETCHLOADS (first lines of the file): xefg_pack_d3d.h reads such a kernel's integer texel fetches from the resource's
+# FETCHLOADS (in the header comment lines before .version): xefg_pack_d3d.h reads such a kernel's integer texel fetches from the resource's
 # buffer (TexelLoads) even for the app's input frames; the texture path costs a point-sample coordinate per tap and ran 3.7x slower.
 #
 # Usage: python gen_prep_ptx.py <out.ptx>

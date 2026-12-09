@@ -1211,8 +1211,11 @@ private:
         ReadTestKnobs();
         // The view format each kernel's slots are bound with, for the texel fetches to read from the buffer
         // (0 = keep the texture: formats differ between dispatches, not a plain texture, or never written by
-        // a dispatch). Only a resource the graph writes needs its shadow copied per generated frame; inputs
-        // are copied once per app frame, and the texture cache serves scattered fetches better than loads.
+        // a dispatch and the kernel is not marked FETCHLOADS). Only a resource the graph writes needs its shadow
+        // copied per generated frame; inputs are copied once per app frame, and for scattered fetches the texture
+        // cache can beat loads. A kernel that reads the app's frames in a regular pattern (input prep: 16 taps
+        // per thread) carries the FETCHLOADS marker and reads them as loads too, which skips the texture unit's
+        // coordinate work per tap (3.7x faster there).
         std::set<int> written;
         for (const Dispatch& d : pack.disp)
             for (const Bind& b : d.binds)
@@ -1248,6 +1251,14 @@ private:
                 else if (auto o = ownTex.find(b.res); o != ownTex.end() && o->second != b.fmt)
                     return Fail(pack.res[b.res].id + ": read in another format than a native kernel writes it");
         }
+        // A kernel whose PTX header (the comment lines before .version) holds "// FETCHLOADS" reads the app's frames from their
+        // buffers too (gen_prep_ptx.py): one look per kernel, and a comment further down never switches it on.
+        std::vector<char> markedLoads(pack.kernels.size(), 0);
+        for (size_t k = 0; k < pack.kernels.size(); ++k)
+        {
+            const std::string_view s(reinterpret_cast<const char*>(pack.kernels[k].ptx.data()), pack.kernels[k].ptx.size());
+            markedLoads[k] = s.substr(0, s.find(".version")).find("// FETCHLOADS") != std::string_view::npos;
+        }
         std::vector<std::map<int, uint32_t>> fmts(pack.kernels.size());
         for (const Dispatch& d : pack.disp)
             for (const Bind& b : d.binds)
@@ -1256,9 +1267,7 @@ private:
                 if (b.slot >= 32)
                     continue;
                 const std::string& kf = pack.kernels[d.kernel].file;
-                const std::vector<uint8_t>& kp = pack.kernels[d.kernel].ptx;
-                const bool wantsLoads = fetchLoads.count(kf) ||
-                                        std::string_view(reinterpret_cast<const char*>(kp.data()), kp.size()).find("// FETCHLOADS") != std::string_view::npos;
+                const bool wantsLoads = fetchLoads.count(kf) || markedLoads[d.kernel];
                 const uint32_t f = x.tex && x.slices == 1 && TexelBytes(b.fmt) == x.texel && (written.count(b.res) || wantsLoads) &&
                                            !fetchTextures.count(kf) && !ownTex.count(b.res) ? b.fmt : 0;
                 auto [it, fresh] = fmts[d.kernel].emplace(b.slot, f);
