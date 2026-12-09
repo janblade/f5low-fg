@@ -84,6 +84,12 @@ void XLog(const char* fmt, ...);
 
 namespace xefgown
 {
+// The host gives XeLL its frame cap in XeLL's own count while XeLL is told fewer generated frames than we show
+// (f5lowHostKeepsShortXellCap, xefg_cuda.cpp; OptiScaler-NR 0.1.43 and newer). Only then do we keep XeLL's frame
+// generation on above its 3 generated frames: an older host would hand XeLL a cap per rendered frame, which XeLL with
+// frame generation on reads per shown frame.
+inline std::atomic<bool> g_hostKeepsShortXellCap { false };
+
 // Contexts whose driver signals (DriverFg) are on (DriverPacing=1: from the arming of the signals to the end of their disarming):
 // xefgCudaDriverMultipliesReflexCap answers 1 while there is one.
 inline std::atomic<int> g_driverSignals { 0 };
@@ -375,9 +381,13 @@ public:
     XellLink xell;                          // under mu
     std::atomic<bool> xellLinked { false };
     // XeLL takes at most 3 generated frames per rendered one (Intel's XeFG never makes more; it refuses 5 with -4,
-    // repro_test 2026-10-28). Above that it is not told frame generation is on and counts the game's own frames.
+    // repro_test 2026-10-28). Above that, with a host that keeps the cap itself (g_hostKeepsShortXellCap), XeLL is told
+    // 3 and keeps lowering latency (xellShort); else it is not told frame generation is on and counts the game's own
+    // frames. Told off, XeLL on NVIDIA lowers no latency at all: NBA 2K27 at 5x, no cap, its Sleep returned at once and
+    // the real frame went out ~91 ms after simulation start, 63 ms at 4x (XL26, 2026-12-09).
     static constexpr uint32_t kXellMaxGenerated = 3;
     std::atomic<bool> xellCountsShown { false };  // XeLL told about our frames (xefgCudaXellCountsRenderedOnly: 0)
+    std::atomic<bool> xellShort { false };        // XeLL told 3 of more generated frames (f5lowXellCountShort: 1)
     bool xellFgOn = false;                  // under mu: what XeLL was last told by SetFgEnabled
     // Under mu: the motion vectors / depth the application tags cannot be used (a format we refuse, a size that does not fit the pack):
     // nothing is generated for them, so XeLL is told frame generation is off until usable ones arrive again. Told "on" with 0 generated
@@ -483,13 +493,16 @@ public:
     // XeLL ignores counts then, so we only report on.
     XellCall XellSync()
     {
-        const uint32_t gen = std::max(1u, std::min(numInterp, maxInterp));
-        const bool fits = gen <= kXellMaxGenerated;
+        const uint32_t want = std::max(1u, std::min(numInterp, maxInterp));
+        const bool fits = want <= kXellMaxGenerated;
+        const bool shortOk = !fits && g_hostKeepsShortXellCap.load(std::memory_order_acquire);
+        const uint32_t gen = fits ? want : kXellMaxGenerated;
         xellCountsShown = xellLinked && fits;
+        xellShort = xellLinked && shortOk;
         const bool inputsOk = !inputs.refused;
         xellInputsRefused = inputs.refused;
         xellListBroken = listBroken.load(std::memory_order_relaxed);
-        const bool on = xellLinked && fits && enabled && inputsOk && !xellListBroken;
+        const bool on = xellLinked && (fits || shortOk) && enabled && inputsOk && !xellListBroken;
         if (!xellLinked || (on == xellFgOn && (!on || gen == xellMaxGen)))
             return {};
         xellFgOn = on;
@@ -499,7 +512,9 @@ public:
              xellListBroken && enabled ? " (our GPU work could not be recorded: generation is off until the swap chain is rebuilt)"
              : !fits && enabled ? " (more generated frames than XeLL takes: it counts the game's own)"
              : !inputsOk && enabled ? " (the tagged motion vectors / depth cannot be used: no frames are generated)" : "");
-        if (on)
+        if (on && shortOk)
+            XLog("xell: told %u generated per rendered frame of %u (XeLL's most) - it keeps lowering latency, the host gives it the cap in that count", gen, want);
+        else if (on)
             XLog("xell: up to %u generated per rendered frame", gen);
         return Stamp({ xell, on ? 1 : 0, appQueue, gen });
     }
@@ -1494,7 +1509,9 @@ public:
             if (xellFgOn)
             {
                 xr = xell;
-                xrCount = n;    // as decided for GetLastPresentStatus; the presenter's own choice (hasPrev) matches it
+                // as decided for GetLastPresentStatus; the presenter's own choice (hasPrev) matches it. At most what XeLL
+                // was told (xellShort: 3 of 4 or 5)
+                xrCount = std::min(n, xellMaxGen);
                 xrSend = true;
                 if (xellDisplayDirty)
                 {
