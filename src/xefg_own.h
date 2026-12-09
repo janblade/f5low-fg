@@ -84,7 +84,7 @@ void XLog(const char* fmt, ...);
 
 namespace xefgown
 {
-// The host keeps a frame cap in its own limiter while XeLL is told fewer generated frames than we show
+// The host gives XeLL its frame cap in XeLL's own count while XeLL is told fewer generated frames than we show
 // (f5lowHostKeepsShortXellCap, xefg_cuda.cpp; OptiScaler-NR 0.1.43 and newer). Only then do we keep XeLL's frame
 // generation on above its 3 generated frames: an older host would hand XeLL a cap per rendered frame, which XeLL with
 // frame generation on reads per shown frame.
@@ -513,7 +513,7 @@ public:
              : !fits && enabled ? " (more generated frames than XeLL takes: it counts the game's own)"
              : !inputsOk && enabled ? " (the tagged motion vectors / depth cannot be used: no frames are generated)" : "");
         if (on && shortOk)
-            XLog("xell: told %u generated per rendered frame of %u (XeLL's most) - it keeps lowering latency, the host's limiter keeps the cap", gen, want);
+            XLog("xell: told %u generated per rendered frame of %u (XeLL's most) - it keeps lowering latency, the host gives it the cap in that count", gen, want);
         else if (on)
             XLog("xell: up to %u generated per rendered frame", gen);
         return Stamp({ xell, on ? 1 : 0, appQueue, gen });

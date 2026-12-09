@@ -1327,8 +1327,8 @@ extern "C" __declspec(dllexport) void __cdecl f5lowHostRoutesMarkers()
     g_hostRoutesMarkers.store(true, std::memory_order_release);
 }
 
-// Not Intel's API: for OptiScaler (0.1.43 and newer), once, before any context is made: the host keeps a frame cap in
-// its own limiter while f5lowXellCountShort says 1 (XeLL then gets no interval). Above XeLL's 3 generated frames a
+// Not Intel's API: for OptiScaler (0.1.43 and newer), once, before any context is made: while f5lowXellCountShort says
+// 1 the host gives XeLL its frame cap in the frames XeLL counts (4 per rendered frame). Above XeLL's 3 generated frames a
 // context then keeps XeLL's frame generation on, told 3, so XeLL keeps lowering latency (XL26). Without the call such a
 // context tells XeLL frame generation is off, as before.
 extern "C" __declspec(dllexport) void __cdecl f5lowHostKeepsShortXellCap()
