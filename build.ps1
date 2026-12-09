@@ -25,7 +25,7 @@
 param([string]$EmbedPack = '', [string]$Python = 'python', [string]$XessInc = '', [string]$VsPath = 'D:\DEV\VS2022', [string]$Dxc = '',
       [string]$StreamlineInc = '', [switch]$TuningTests)
 $ErrorActionPreference = 'Stop'
-$tuneDef = if ($TuningTests) { '/DF5LOW_TUNING_TESTS' } else { '' }       # -TuningTests: the co-runner knob (XEFG_CUDA_CORUN), never in a release
+$tuneDef = if ($TuningTests) { '/DF5LOW_TUNING_TESTS' } else { '' }       # -TuningTests: the co-runner and register-limit knobs (XEFG_CUDA_CORUN, XEFG_CUDA_MAXNREG), never in a release (audit --dll fails on them)
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $src = Join-Path $root 'src'
 $out = Join-Path $root 'build'
