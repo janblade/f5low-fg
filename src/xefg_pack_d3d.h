@@ -27,6 +27,7 @@
 #include <map>
 
 #include <set>
+#include <string_view>
 #include <thread>
 
 namespace xefgpack
@@ -1100,6 +1101,14 @@ private:
         return s;
     }
 
+    // x / K (K = 255, 1023, 3) of an integer x in 0..K, rounded to nearest as div.rn.f32 does, without the division's
+    // long sequence: q = x * (1 / K) rounded, then one correction with the exact residual, q + (x - q K) / K. `rcp` is
+    // 1 / K as f32 and `negK` is -K; equal to div.rn.f32 for every x of the three K (checked for all of them).
+    static std::string UnormDiv(const char* rcp, const char* negK)
+    {
+        return std::string("mul.rn.f32 %xq, %xf, ") + rcp + "; fma.rn.f32 %xe, %xq, " + negK + ", %xf; fma.rn.f32 %xf, %xe, " + rcp + ", %xq;";
+    }
+
     // An integer texel fetch through the point handle (HLSL Texture2D.Load) needs no texture: it reads the
     // slot's pitched buffer (u64 pointer at +0, width +16, height +20, pitch +36) and converts the texel as
     // the texture unit would - UNORM8 c / 255, half -> float, missing channels (0, 0, 1) - with all four
@@ -1143,18 +1152,18 @@ private:
             case 28:        // R8G8B8A8_UNORM
                 body = "@%xin ld.global.b32 %xr, [%xa];\n";
                 for (int c = 0; c < 4; ++c)
-                    body += "    bfe.u32 %xs, %xr, " + std::to_string(8 * c) + ", 8; cvt.rn.f32.u32 %xf, %xs; div.rn.f32 %xf, %xf, 0f437F0000; mov.b32 %xc" +
+                    body += "    bfe.u32 %xs, %xr, " + std::to_string(8 * c) + ", 8; cvt.rn.f32.u32 %xf, %xs; " + UnormDiv("0f3B808081", "0fC37F0000") + " mov.b32 %xc" +
                             std::to_string(c) + ", %xf;\n";
                 break;
             case 24:        // R10G10B10A2_UNORM (the HDR10 frames and the multi-frame model's reconstruction images)
                 body = "@%xin ld.global.b32 %xr, [%xa];\n";
                 for (int c = 0; c < 4; ++c)
                     body += "    bfe.u32 %xs, %xr, " + std::to_string(10 * c) + ", " + (c < 3 ? "10" : "2") +
-                            "; cvt.rn.f32.u32 %xf, %xs; div.rn.f32 %xf, %xf, " + (c < 3 ? "0f447FC000" : "0f40400000") + "; mov.b32 %xc" +
+                            "; cvt.rn.f32.u32 %xf, %xs; " + (c < 3 ? UnormDiv("0f3A802008", "0fC47FC000") : UnormDiv("0f3EAAAAAB", "0fC0400000")) + " mov.b32 %xc" +
                             std::to_string(c) + ", %xf;\n";
                 break;
             case 61:        // R8_UNORM
-                body = "@%xin ld.global.u8 %xr, [%xa];\n    cvt.rn.f32.u32 %xf, %xr; div.rn.f32 %xf, %xf, 0f437F0000; mov.b32 %xc0, %xf;\n"
+                body = "@%xin ld.global.u8 %xr, [%xa];\n    cvt.rn.f32.u32 %xf, %xr; " + UnormDiv("0f3B808081", "0fC37F0000") + " mov.b32 %xc0, %xf;\n"
                        "    mov.b32 %xc3, " + std::string(one) + ";\n";
                 break;
             case 34:        // R16G16_FLOAT
@@ -1181,7 +1190,7 @@ private:
             guard.erase(0, guard.find_first_not_of(" \t"));
             const std::string x = ptx.substr(cOpen + 1, cComma - cOpen - 1), y = ptx.substr(cComma + 2, cClose - cComma - 2);
             out.append(ptx, from, lineStart - from);
-            out += "    { .reg .b64 %xa, %xo; .reg .b32 %xw, %xht, %xp, %xr, %xs, %xc0, %xc1, %xc2, %xc3; .reg .f32 %xf; .reg .b16 %xh0, %xh1; .reg .pred %xin;\n";
+            out += "    { .reg .b64 %xa, %xo; .reg .b32 %xw, %xht, %xp, %xr, %xs, %xc0, %xc1, %xc2, %xc3; .reg .f32 %xf, %xq, %xe; .reg .b16 %xh0, %xh1; .reg .pred %xin;\n";
             out += "    ld.param.u32 %xw, [" + slot + "+16]; ld.param.u32 %xht, [" + slot + "+20]; ld.param.u32 %xp, [" + slot + "+36]; ld.param.u64 %xa, [" + slot + "+0];\n";
             out += "    setp.lt.u32 %xin, " + x + ", %xw; setp.lt.and.u32 %xin, " + y + ", %xht, %xin;\n";
             out += "    mul.wide.u32 %xo, " + y + ", %xp; add.u64 %xa, %xa, %xo; mul.wide.u32 %xo, " + x + ", " + std::to_string(TexelBytes(f->second)) +
@@ -1202,8 +1211,11 @@ private:
         ReadTestKnobs();
         // The view format each kernel's slots are bound with, for the texel fetches to read from the buffer
         // (0 = keep the texture: formats differ between dispatches, not a plain texture, or never written by
-        // a dispatch). Only a resource the graph writes needs its shadow copied per generated frame; inputs
-        // are copied once per app frame, and the texture cache serves scattered fetches better than loads.
+        // a dispatch and the kernel is not marked FETCHLOADS). Only a resource the graph writes needs its shadow
+        // copied per generated frame; inputs are copied once per app frame, and for scattered fetches the texture
+        // cache can beat loads. A kernel that reads the app's frames in a regular pattern (input prep: 16 taps
+        // per thread) carries the FETCHLOADS marker and reads them as loads too, which skips the texture unit's
+        // coordinate work per tap (3.7x faster there).
         std::set<int> written;
         for (const Dispatch& d : pack.disp)
             for (const Bind& b : d.binds)
@@ -1239,6 +1251,14 @@ private:
                 else if (auto o = ownTex.find(b.res); o != ownTex.end() && o->second != b.fmt)
                     return Fail(pack.res[b.res].id + ": read in another format than a native kernel writes it");
         }
+        // A kernel whose PTX header (the comment lines before .version) holds "// FETCHLOADS" reads the app's frames from their
+        // buffers too (gen_prep_ptx.py): one look per kernel, and a comment further down never switches it on.
+        std::vector<char> markedLoads(pack.kernels.size(), 0);
+        for (size_t k = 0; k < pack.kernels.size(); ++k)
+        {
+            const std::string_view s(reinterpret_cast<const char*>(pack.kernels[k].ptx.data()), pack.kernels[k].ptx.size());
+            markedLoads[k] = s.substr(0, s.find(".version")).find("// FETCHLOADS") != std::string_view::npos;
+        }
         std::vector<std::map<int, uint32_t>> fmts(pack.kernels.size());
         for (const Dispatch& d : pack.disp)
             for (const Bind& b : d.binds)
@@ -1247,7 +1267,8 @@ private:
                 if (b.slot >= 32)
                     continue;
                 const std::string& kf = pack.kernels[d.kernel].file;
-                const uint32_t f = x.tex && x.slices == 1 && TexelBytes(b.fmt) == x.texel && (written.count(b.res) || fetchLoads.count(kf)) &&
+                const bool wantsLoads = fetchLoads.count(kf) || markedLoads[d.kernel];
+                const uint32_t f = x.tex && x.slices == 1 && TexelBytes(b.fmt) == x.texel && (written.count(b.res) || wantsLoads) &&
                                            !fetchTextures.count(kf) && !ownTex.count(b.res) ? b.fmt : 0;
                 auto [it, fresh] = fmts[d.kernel].emplace(b.slot, f);
                 if (!fresh && it->second != f)

@@ -10,6 +10,7 @@
 // Usage: repro_test.exe <xefg dll> [libxell.dll]     (Intel's XeFG wants XeLL; ours ignores it)
 //   REPRO_DEBUG=1   the D3D12 debug layer (its errors and warnings are printed; exit code 2)
 //   REPRO_HDR=1     an R10G10B10A2 swap chain (the own generator then uses the pack's hdr\ part)
+//   REPRO_BGRA=1    a B8G8R8A8 swap chain (the frames are swapped to R8G8B8A8 before the pack reads them)
 //   REPRO_INITFLAGS=n  XeFG init flags (default 1 = inverted depth; 0 runs the pack's non-inverted-depth module variants)
 //   REPRO_W / REPRO_H  output (back buffer) size (default 1920x1080; with REPRO_RW / REPRO_RH for the render size)
 //   REPRO_OFF=N     frames before frame generation is turned on (default 120)
@@ -746,7 +747,7 @@ int main(int argc, char** argv)
     DXGI_SWAP_CHAIN_DESC1 sd {};
     sd.Width = static_cast<UINT>(EnvInt("REPRO_W", 1920));     // REPRO_W / REPRO_H: the output (back buffer) size
     sd.Height = static_cast<UINT>(EnvInt("REPRO_H", 1080));
-    sd.Format = EnvInt("REPRO_HDR", 0) == 1 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.Format = EnvInt("REPRO_HDR", 0) == 1 ? DXGI_FORMAT_R10G10B10A2_UNORM : EnvInt("REPRO_BGRA", 0) == 1 ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = 3;
