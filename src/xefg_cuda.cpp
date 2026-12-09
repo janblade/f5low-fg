@@ -1269,7 +1269,7 @@ __declspec(dllexport) uint32_t xefgCudaXellCountsRenderedOnly()
 {
     std::lock_guard<std::mutex> lk(g_ownLock);
     for (const auto& o : g_own)
-        if (!o.second->xellCountsShown)
+        if (!o.second->xellCountsShown && !o.second->xellShort)
             return 1u;
     // DLSS-G tells XeLL nothing either (it runs Reflex in its own Streamline)
     std::lock_guard<std::mutex> lk2(g_dlssgLock);
@@ -1325,6 +1325,26 @@ static std::atomic<bool> g_hostRoutesMarkers { false };
 extern "C" __declspec(dllexport) void __cdecl f5lowHostRoutesMarkers()
 {
     g_hostRoutesMarkers.store(true, std::memory_order_release);
+}
+
+// Not Intel's API: for OptiScaler (0.1.43 and newer), once, before any context is made: the host keeps a frame cap in
+// its own limiter while f5lowXellCountShort says 1 (XeLL then gets no interval). Above XeLL's 3 generated frames a
+// context then keeps XeLL's frame generation on, told 3, so XeLL keeps lowering latency (XL26). Without the call such a
+// context tells XeLL frame generation is off, as before.
+extern "C" __declspec(dllexport) void __cdecl f5lowHostKeepsShortXellCap()
+{
+    xefgown::g_hostKeepsShortXellCap.store(true, std::memory_order_release);
+}
+
+// Not Intel's API: 1 while a context tells XeLL fewer generated frames than it shows (5x / 6x, after
+// f5lowHostKeepsShortXellCap): a cap XeLL held would count 4 shown frames per rendered one. Asked at each cap decision.
+extern "C" __declspec(dllexport) uint32_t __cdecl f5lowXellCountShort()
+{
+    std::lock_guard<std::mutex> lk(g_ownLock);
+    for (const auto& o : g_own)
+        if (o.second->xellShort)
+            return 1u;
+    return 0u;
 }
 
 // Not Intel's API: for OptiScaler's Reflex frame-cap fix (OptiScaler-NR 0.1.36 and newer ask at each cap decision).
