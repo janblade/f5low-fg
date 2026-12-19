@@ -89,7 +89,7 @@ struct Presenter
     void Done(const Batch& b)
     {
         if (b.leadT > 0)
-            lead.EndFrame(Ms(b.leadT), Ms(b.step));
+            lead.EndFrame(Ms(b.leadT), Ms(b.step), Ms(b.step * (b.n + 1)));
     }
 };
 
@@ -293,7 +293,7 @@ static void GoldenCase(const char* name, const std::vector<double>& ready, uint3
         }
         pacer.BatchDone(b);
         if (rb.leadT > 0)
-            ref.lead.EndFrame(Ms(rb.leadT), Ms(rb.step));
+            ref.lead.EndFrame(Ms(rb.leadT), Ms(rb.step), Ms(rb.step * (rb.n + 1)));
     }
     printf("  golden %-22s %ux: %d targets identical to the frozen presenter (%d metered batches, %d burst frames, %d flip-lead releases)\n", name, gen + 1, compared,
            meteredBatches, burstFrames, earlyFrames);

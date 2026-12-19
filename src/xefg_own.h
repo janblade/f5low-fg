@@ -3685,7 +3685,8 @@ private:
         }
 
         if (f.lead > 0)
-            leadState.EndFrame(static_cast<double>(f.lead) * 1000.0 / freq(), static_cast<double>(f.step) * 1000.0 / freq());
+            leadState.EndFrame(static_cast<double>(f.lead) * 1000.0 / freq(), static_cast<double>(f.step) * 1000.0 / freq(),
+                               static_cast<double>(f.step) * (nGen + 1) * 1000.0 / freq());
 
         // 3. The application's frame, and cur -> prev. Its list failed, or anything broke since the frame's inputs were copied: not
         // presented (the frame is dropped whole; its retire and stats still happen), the next frames pass through (listBroken).

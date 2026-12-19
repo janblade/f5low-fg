@@ -194,7 +194,8 @@ public:
     {
         std::lock_guard<std::mutex> l(mu);
         if (b.leadTicks > 0)
-            lead.EndFrame(static_cast<double>(b.leadTicks) * 1000.0 / freq, static_cast<double>(b.stepTicks) * 1000.0 / freq);
+            lead.EndFrame(static_cast<double>(b.leadTicks) * 1000.0 / freq, static_cast<double>(b.stepTicks) * 1000.0 / freq,
+                          static_cast<double>(b.stepTicks) * (b.generated + 1) * 1000.0 / freq);
     }
 
     void Info(F5LowPacerInfo& o)
