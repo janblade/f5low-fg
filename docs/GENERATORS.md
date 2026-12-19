@@ -327,7 +327,8 @@ that. A generator without a pack surface cannot be driven yet, so `Create` refus
     A/B is pending. `kAutoMaxBurst` is unchanged: `SinkPace=schedule` at 3x-6x uses
     the GPU stamps and the lag, the A/B decides whether Auto may follow. Only our own GPU wait counts as
     late for the lead (a frame that arrived after its time is presented on arrival and does not raise it). After a late frame the lead
-    stays raised for up to 128 application frames (`pacelead::kWindow`) and eases down by 1/16 per frame, so a menu (short bursts) that
+    stays raised for up to 128 application frames (`pacelead::kWindow`) and eases down by 1/16 per frame (the own generator and the pacer API give
+    `EndFrame` the app's interval and hold it for 2 s, `kHoldMs`, at most 128 frames; the sink does not), so a menu (short bursts) that
     follows keeps the higher lead's latency for a few seconds. A Present with `DXGI_PRESENT_TEST` is neither stamped nor sampled.
   - *Tests.* `tests/build_mfgunlock_tests.ps1` builds `xefg_unlock_test.exe <libxess_fg.dll> <libxell.dll>` (sites found once, Locate changes
     nothing, Apply changes exactly the planned bytes); the harness: `repro_test` with `F5LOW_GENERATOR=intel REPRO_INTERP=n XEFG_CUDA_INTEL_LIBRARY=<OptiScaler-style folder>\libxess_fg.dll F5LOW_SINK_STATS=1 SINK_PROBE=1 REPRO_BAR=1 REPRO_FRONT=1 XEFG_CUDA_LOG=1` and Intel's libxell.dll as the second argument
