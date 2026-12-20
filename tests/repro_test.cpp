@@ -1190,6 +1190,8 @@ int main(int argc, char** argv)
         char reason[256] = {};
         const int st = getStatus ? getStatus(reason, static_cast<int>(sizeof(reason))) : -1;
         printf("f5lowGetStatus at the end: %d \"%s\"\n", st, reason);
+        if (auto heldMs = reinterpret_cast<double(__cdecl*)()>(GetProcAddress(dll, "f5lowPresentToGenerationMs")))
+            printf("f5lowPresentToGenerationMs at the end: %.2f\n", heldMs());
     }
 
     xefgSwapChainSetEnabled(h, 0);

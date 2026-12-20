@@ -1360,6 +1360,17 @@ __declspec(dllexport) uint32_t xefgCudaDriverMultipliesReflexCap()
     return g_dlssg.empty() && xefgown::g_driverSignals.load() == 0 ? 0u : 1u;
 }
 
+// Not Intel's API: for the host's input latency line (OptiScaler 0.1.43 and newer). The smoothed time in ms from the game's Present call to
+// our generator starting on that frame: the later of the presenter taking it and the game's GPU work on it being done. -1 when no frame went
+// into generation in the last 500 ms, and with the other generators (only the own one on D3D12 measures it). Thread-safe, no lock.
+extern "C" __declspec(dllexport) double __cdecl f5lowPresentToGenerationMs()
+{
+    LARGE_INTEGER now {}, frequency {};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return hostlatency::g_presentToGeneration.Get(now.QuadPart, frequency.QuadPart);
+}
+
 // Not Intel's API: for OptiScaler. What f5low decided for the most recent context: 0 not decided yet, 1 own generator,
 // 2 forwarding to Intel's libxess_fg, 3 unavailable. `reason` (if non-null and reasonSize > 0) gets a NUL-terminated
 // one-line UTF-8 text, cut to fit. Thread-safe, callable at any time.
