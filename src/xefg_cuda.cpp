@@ -1361,7 +1361,7 @@ __declspec(dllexport) uint32_t xefgCudaDriverMultipliesReflexCap()
 }
 
 // Not Intel's API: for the host's input latency line (OptiScaler 0.1.43 and newer). The smoothed time in ms from the game's Present call to
-// our generator starting on that frame: the later of the presenter taking it and the game's GPU work on it being done. -1 when no frame went
+// our generator starting on that frame: the later of F5Low taking it and the game's GPU work on it being done. -1 when no frame went
 // into generation in the last 500 ms, and with the other generators (only the own one on D3D12 measures it). Thread-safe, no lock.
 extern "C" __declspec(dllexport) double __cdecl f5lowPresentToGenerationMs()
 {

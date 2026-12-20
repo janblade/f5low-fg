@@ -11,7 +11,8 @@ inline constexpr double kStaleMs = 500.0;
 class PresentToGeneration
 {
 public:
-    // One frame that goes into generation. All times in clock ticks: the game's Present call, when the presenter took the frame, when the
+    // One frame that goes into generation. All times in clock ticks: the game's Present call, when the generator took the frame (the
+    // presenter, or with GenBlock the generation thread), when the
     // game's GPU work of that frame was done. It starts at the later of the last two. A negative length is dropped (a bad stamp).
     void Note(long long arrive, long long pick, long long ready, long long ticksPerSecond)
     {

@@ -1781,6 +1781,7 @@ private:
         Conversion conv[2];                 // motion, depth: converted from their raw copy (ConvertIn)
         // GenBlock (GenAhead): generated already on the generation thread, into aheadRing[set] and aheadHeld[set] (set = frame % aheadSets)
         bool pre = false;
+        long long genAt = 0;                // when the generation thread took it: its generation starts there, not at Pick
         uint32_t preN = 0;                  // its generated frames
         UINT64 preDone[kMaxInterp + 1] {};  // genFence: generated frame k done at preDone[k - 1]; the own picture and cur -> prev at preDone[preN]
     };
@@ -2757,7 +2758,7 @@ private:
         statArriveToPick += static_cast<double>(pickT - j.arrive) * 1000.0 / freq();
         statArriveToReady += static_cast<double>(ready - j.arrive) * 1000.0 / freq();
         if (j.usable)                       // it goes into generation: for the host's input latency line
-            hostlatency::g_presentToGeneration.Note(j.arrive, pickT, ready, static_cast<long long>(freq()));
+            hostlatency::g_presentToGeneration.Note(j.arrive, j.pre ? j.genAt : pickT, ready, static_cast<long long>(freq()));
         // The GPU's share of the app interval (DriverPacing=1): how long after the game's Present call its GPU work finished, over the
         // app's interval (ri.ms, the smoothed ready-to-ready time), smoothed by 1/8.
         if (const double share = oobdriver::LoadShare(static_cast<double>(ready - j.arrive) * 1000.0 / freq(), ri.ms); share >= 0.0)
@@ -4567,6 +4568,7 @@ private:
     // history ends here, and the presenter shows the frame as it is.
     void GenAhead(Job& j)
     {
+        j.genAt = Now();
         testFrameNow.store(j.frame, std::memory_order_relaxed);
         if (!j.usable)
         {
