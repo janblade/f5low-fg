@@ -65,4 +65,5 @@ licence text is in the files).
 ## Exports
 
 Besides Intel's `xefgSwapChain*` API: `f5lowGetStatus` (which generator runs and why),
+`f5lowPresentToGenerationMs` (how long a game frame waits before generation starts on it),
 `xefgCudaXellCountsRenderedOnly` and `xefgCudaDriverMultipliesReflexCap`; see docs/GENERATORS.md.

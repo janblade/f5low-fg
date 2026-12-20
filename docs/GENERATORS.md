@@ -592,6 +592,9 @@ Present, a refused state ends after two usable frames, and the warning is logged
   fit, for example `own generator (pack built in memory), D3D12` or
   `own generator unavailable: <what is missing> - forwarding to Intel XeFG`. Thread-safe, callable before any context;
   the state stays after the last context is destroyed.
+- `double __cdecl f5lowPresentToGenerationMs()` - for the host's input latency line: the smoothed time in ms from the game's `Present` call
+  to our generator starting on that frame (the later of the presenter taking it and its GPU work being done, `src/host_latency.h`). `-1`
+  when no frame went into generation in the last 500 ms; always with the other generators and on Vulkan. Thread-safe.
 - `uint32_t xefgCudaXellCountsRenderedOnly()` - XeLL cap accounting (see `src/xefg_cuda.cpp`); 1 also while a dlssg context runs.
 - `uint32_t xefgCudaDriverMultipliesReflexCap()` - OptiScaler's Reflex frame-cap fix asks at each cap decision: 1 while a
   dlssg context runs, or an own context is about to send or holds the frame generation multiplier for the driver (`DriverPacing=2` or

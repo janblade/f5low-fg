@@ -51,6 +51,7 @@
 #include "generator.h"
 #include "generators/own.h"
 #include "generators/stubs.h"
+#include "host_latency.h"
 #include "pace_lead.h"
 #include "pace_wait.h"
 #include "oob_driver.h"
@@ -2755,6 +2756,8 @@ private:
         statBehind += static_cast<double>(submitted.load() - j.frame - 1);
         statArriveToPick += static_cast<double>(pickT - j.arrive) * 1000.0 / freq();
         statArriveToReady += static_cast<double>(ready - j.arrive) * 1000.0 / freq();
+        if (j.usable)                       // it goes into generation: for the host's input latency line
+            hostlatency::g_presentToGeneration.Note(j.arrive, pickT, ready, static_cast<long long>(freq()));
         // The GPU's share of the app interval (DriverPacing=1): how long after the game's Present call its GPU work finished, over the
         // app's interval (ri.ms, the smoothed ready-to-ready time), smoothed by 1/8.
         if (const double share = oobdriver::LoadShare(static_cast<double>(ready - j.arrive) * 1000.0 / freq(), ri.ms); share >= 0.0)
