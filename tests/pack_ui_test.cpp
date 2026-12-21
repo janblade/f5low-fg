@@ -125,7 +125,10 @@ static void CheckRecipeManifest(const fs::path& path, unsigned fmt, const char* 
     }
     const std::vector<std::string> lines = Lines(text);
     const std::string f = std::to_string(fmt);
-    CHECK(HasLine(lines, "resource R162 tex {OW} {OH} 1 " + f + " 4"), (std::string(what) + ": resource R162").c_str());
+    // The UI texture is the application's 8-bit R8G8B8A8 one in both packs (a tagged texture is copied raw: in the HDR10 part a
+    // R10G10B10A2 slot would read its bytes as 10-bit fields and the UI came out as noise), the back buffer and HUD-less colour follow the swap chain.
+    const std::string uf = "28";
+    CHECK(HasLine(lines, "resource R162 tex {OW} {OH} 1 " + uf + " 4"), (std::string(what) + ": resource R162").c_str());
     CHECK(HasLine(lines, "resource R163 tex {OW} {OH} 1 " + f + " 4"), (std::string(what) + ": resource R163").c_str());
     CHECK(HasLine(lines, "role ui R162"), (std::string(what) + ": role ui R162").c_str());
     CHECK(HasLine(lines, "role backbuffer R163"), (std::string(what) + ": role backbuffer R163").c_str());
@@ -135,7 +138,7 @@ static void CheckRecipeManifest(const fs::path& path, unsigned fmt, const char* 
     const std::vector<std::string> body = DispatchBody(lines, 31);
     CHECK(!body.empty(), (std::string(what) + ": dispatch 31 found").c_str());
     CHECK(HasLine(body, "bind 8 R1 " + f), (std::string(what) + ": slot 8 = plain frame_cur").c_str());
-    CHECK(HasLine(body, "bind 9 R162 " + f), (std::string(what) + ": slot 9 = R162").c_str());
+    CHECK(HasLine(body, "bind 9 R162 " + uf), (std::string(what) + ": slot 9 = R162").c_str());
     CHECK(HasLine(body, "bind 10 R163 " + f), (std::string(what) + ": slot 10 = R163").c_str());
     CHECK(HasLine(body, "patch 0 14 ui_mode"), (std::string(what) + ": patch 0 14 ui_mode").c_str());
     bool byT = false;
@@ -422,7 +425,7 @@ static void CheckBuilt(const std::wstring& libxess, const std::wstring& dllPath)
         if (rUi >= 0)
         {
             const Resource& r = p.res[rUi];
-            CHECK(r.tex && r.w == 2560 && r.h == 1440 && r.dxgi == fmt && r.texel == 4,
+            CHECK(r.tex && r.w == 2560 && r.h == 1440 && r.dxgi == 28 && r.texel == 4,
                   (what + ": R162 is a 2560x1440 frame texture").c_str());
             CHECK(r.init.empty(), (what + ": R162 carries no init data").c_str());
         }
@@ -459,7 +462,7 @@ static void CheckBuilt(const std::wstring& libxess, const std::wstring& dllPath)
             CHECK(b8->res == p.Find("R1") && b8->byT[0] < 0 && b8->byT[1] < 0 && b8->fmt == fmt,
                   (what + ": slot 8 = plain frame_cur").c_str());
         if (b9)
-            CHECK(b9->res == p.Find("R162") && b9->byT[0] < 0 && b9->byT[1] < 0 && b9->fmt == fmt,
+            CHECK(b9->res == p.Find("R162") && b9->byT[0] < 0 && b9->byT[1] < 0 && b9->fmt == 28,
                   (what + ": slot 9 = plain R162").c_str());
         if (b10)
             CHECK(b10->res == p.Find("R163") && b10->byT[0] < 0 && b10->byT[1] < 0 && b10->fmt == fmt,
