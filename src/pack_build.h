@@ -77,8 +77,9 @@ using Bundle = std::map<std::string, std::vector<uint8_t>>;
 bool ParseBundle(const uint8_t* data, size_t size, Bundle& out, std::string* error);
 
 // The builder's pack layout: logged with the pack. Raise it on ANY change to the builder, to ResolveManifest, to the pack layout
-// or to which files the pack holds. (4: the pack is built in memory, no folder is made at all.)
-inline constexpr int kFormatVersion = 4;
+// or to which files the pack holds. (4: the pack is built in memory, no folder is made at all.
+// 5: the i0 pack carries the UI composition inputs - the ui / backbuffer roles R162 / R163 and the ui_mode patch.)
+inline constexpr int kFormatVersion = 5;
 
 // The pack's files by lower-case relative path with '\' separators ("manifest.txt", "data\r7.bin", "hdr\manifest.txt").
 // Same type as xefgpack::PackFiles (xefg_pack.h).

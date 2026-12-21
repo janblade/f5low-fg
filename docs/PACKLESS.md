@@ -44,7 +44,7 @@ PC runs on the D3D12 path only.
    About 10 MB (282 files) stay in memory; the build itself peaks some 55-75 MB above the process for ~0.15 s (the
    file, the decoded modules, the weights being re-tiled).
    `kFormatVersion` (`pack_build.h`, logged with the pack) is the builder's pack layout: raise it on ANY change to the builder,
-   `ResolveManifest`, the pack layout or the set of files. 4 = built in memory. Formats 2 and 3 kept the pack in
+   `ResolveManifest`, the pack layout or the set of files. 4 and 5 = built in memory (5: the i0 pack carries the UI composition inputs, the ui / backbuffer roles and the ui_mode patch). Formats 2 and 3 kept the pack in
    `<DLL dir>\f5low_cache\<key>\` (or `%LOCALAPPDATA%\f5low\f5low_cache\<key>\`) as plain files; `RemoveLegacyCaches` renames each such folder to `<name>.f5low-del` and deletes it (a `*.f5low-del` folder left by a
    delete that failed, a file in use, is retried at every start; if the rename fails, everything but the marker goes first and
    the marker stays while anything is left); it deletes every such folder in both roots after the pack is ready (a folder with our `complete` marker of any format, or an unfinished
