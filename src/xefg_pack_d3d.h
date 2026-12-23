@@ -282,6 +282,23 @@ public:
                         if (s.res == b.res && !s.own)
                             s.fresh = false;
         }
+#ifdef F5LOW_TUNING_TESTS
+        if (emptyN && !stamps && to >= pack.disp.size() && emptyShader)
+        {
+            if (!wrote.empty())
+            {
+                UavBarrier(cl);
+                wrote.clear();
+            }
+            uint64_t dummy[2] = {};
+            for (unsigned e = 0; e < emptyN; ++e)
+            {
+                nv.LaunchCubin(cl, emptyShader, emptyBlocks, 1, 1, dummy, sizeof(dummy));
+                if (emptyBarrier)
+                    UavBarrier(cl);
+            }
+        }
+#endif
         if (!wrote.empty())
             UavBarrier(cl);         // the caller reads the results
         return true;
@@ -802,6 +819,9 @@ LOOP:
         bool full = false;
     };
     bool depSched = false;
+    void* emptyShader = nullptr;
+    unsigned emptyN = 0, emptyBlocks = 0;
+    bool emptyBarrier = false;
     std::map<std::pair<size_t, size_t>, std::vector<size_t>> depOrder;
     DepInfo DepOf(size_t i) const
     {
@@ -1463,6 +1483,37 @@ private:
             indep.push_back(samples);
             if (samples && !Independent(s))
                 return Fail(k.file + ": cannot rewrite its texture sampling for independent mode");
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_ABLATE_A="<ptx file prefix>,...": CEILING TEST ONLY, wrong pictures. Every ld.shared of an mma A fragment (%a<n>) becomes a constant move
+            if (const std::string ab = TestEnv("XEFG_CUDA_ABLATE_A"); !ab.empty())
+                for (size_t at = 0; at < ab.size(); at = ab.find(',', at) == std::string::npos ? ab.size() : ab.find(',', at) + 1)
+                {
+                    const size_t e = ab.find(',', at), len = (e == std::string::npos ? ab.size() : e) - at;
+                    if (!len || k.file.compare(0, len, ab, at, len))
+                        continue;
+                    std::string out;
+                    size_t pos = 0, n = 0;
+                    while (pos < s.size())
+                    {
+                        size_t eol = s.find('\n', pos);
+                        if (eol == std::string::npos)
+                            eol = s.size();
+                        const std::string line = s.substr(pos, eol - pos);
+                        const size_t m = line.find("ld.shared.b32 %a");
+                        if (m != std::string::npos && line.find("[%q") != std::string::npos)
+                        {
+                            const size_t c = line.find(',', m);
+                            out += "    mov.b32 " + line.substr(m + 14, c - m - 14) + ", " + std::to_string(0x3a3b3c3du + 0x01010101u * static_cast<unsigned>(n % 4)) + ";\n";
+                            ++n;
+                        }
+                        else
+                            out += line + "\n";
+                        pos = eol + 1;
+                    }
+                    s = out;
+                    KLog("XEFG_CUDA_ABLATE_A: %s: %zu A loads replaced by constants", k.file.c_str(), n);
+                    break;
+                }
+#endif
             std::vector<uint8_t> ptx(s.begin(), s.end());
             ptx.push_back(0);
 #ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_MAXNREG="<ptx file prefix>=<registers>,...": a .maxnreg in that kernel's PTX (register sweep)
@@ -1547,6 +1598,26 @@ TAIL:
             return false;
         if (int r = nv.CreateCubin(dev, bin.data(), static_cast<unsigned>(bin.size()), 256, 1, 1, 0, "fill", &fillShader))
             return Fail("fill: NvAPI_D3D12_CreateCubinComputeShaderEx " + std::to_string(r));
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_EMPTY="<count>,<blocks>,<barrier 0|1>": that many empty 8x8 dispatches at the end of the tail (launch / barrier cost)
+        {
+            static const char kEmpty[] = ".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry empty()\n{\n    ret;\n}\n";
+            if (!emptyShader)
+            {
+                if (!Cubin(std::vector<uint8_t>(kEmpty, kEmpty + sizeof(kEmpty)), "empty", bin))
+                    return false;
+                if (int r = nv.CreateCubin(dev, bin.data(), static_cast<unsigned>(bin.size()), 8, 8, 1, 0, "empty", &emptyShader))
+                    return Fail("empty: NvAPI_D3D12_CreateCubinComputeShaderEx " + std::to_string(r));
+            }
+            unsigned a = 0, b = 0, c = 0;
+            if (sscanf(TestEnv("XEFG_CUDA_EMPTY").c_str(), "%u,%u,%u", &a, &b, &c) == 3 && a && b)
+            {
+                emptyN = a;
+                emptyBlocks = b;
+                emptyBarrier = c != 0;
+                KLog("XEFG_CUDA_EMPTY: %u empty dispatches of %u blocks %s a barrier each, at the end of the tail", a, b, c ? "with" : "without");
+            }
+        }
+#endif
         // swaprb (xefg_pack.h kSwapRbPtx): R <-> B of every 32-bit texel.
         if (!Cubin(std::vector<uint8_t>(kSwapRbPtx, kSwapRbPtx + sizeof(kSwapRbPtx)), "swaprb", bin))
             return false;

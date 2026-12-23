@@ -47,7 +47,7 @@ MAGICS = {
 RE_NV_NAME = re.compile(r"(^|/)(nvngx_[^/]*|nvngx\.[^/]*|sl\.[^/]*\.dll|sl\.xefg_[^/]*|xefg_slinterposer\.dll|nvapi64?\.dll|nvcuda\.dll)$", re.I)
 NV_BIN_MARKERS = (b".nv_fatb", b"nvFatbin", b"__nv_fatbin", b".nv.info")
 # Test knobs that only a `build.ps1 -TuningTests` build compiles in (F5LOW_TUNING_TESTS); a release DLL carries neither name.
-TUNING_KNOBS = (b"XEFG_CUDA_CORUN", b"XEFG_CUDA_MAXNREG", b"XEFG_CUDA_GRAPHDEP", b"XEFG_CUDA_DEPDUMP")
+TUNING_KNOBS = (b"XEFG_CUDA_CORUN", b"XEFG_CUDA_MAXNREG", b"XEFG_CUDA_GRAPHDEP", b"XEFG_CUDA_DEPDUMP", b"XEFG_CUDA_ABLATE_A", b"XEFG_CUDA_EMPTY")
 # DXBC: the signature, a 16-byte digest, then version 1.0 (the bare word is fine in docs)
 RE_DXBC = re.compile(b"DXBC.{16}" + re.escape(bytes.fromhex("01000000")), re.S)
 
