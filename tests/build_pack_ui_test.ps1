@@ -26,6 +26,7 @@ Set-Content -Path (Join-Path $out '_build_put.bat') -Value $cmd -Encoding ascii
 Remove-Item (Join-Path $out 'pack_ui_test.exe') -ErrorAction SilentlyContinue
 cmd /c (Join-Path $out '_build_put.bat')
 Get-Content (Join-Path $out '_build_put.log') | Select-String -Pattern 'error|warning' | ForEach-Object { $_.Line }
+if (-not (Test-Path (Join-Path $out 'pack_ui_test.exe'))) { Write-Host "pack_ui_test build log kept: $(Join-Path $out '_build_put.log')"; throw 'pack_ui_test build failed' }
 Remove-Item (Join-Path $out '_build_put.bat'), (Join-Path $out '_build_put.log'), (Join-Path $out '_zstd_put.obj'), (Join-Path $out 'pack_ui_test.obj'), (Join-Path $out 'pack_build.obj'), (Join-Path $out 'intel_file_source.obj'), (Join-Path $out 'intel_modules.obj') -ErrorAction SilentlyContinue
 if (-not (Test-Path (Join-Path $out 'pack_ui_test.exe'))) { throw 'pack_ui_test build failed' }
 & (Join-Path $out 'pack_ui_test.exe') $root

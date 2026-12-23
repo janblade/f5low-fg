@@ -2368,6 +2368,7 @@ F5LOW_FRAMES_API F5LowFramesResult f5lowFramesCreate(const F5LowFramesCreateInfo
         p.gpuSm = have;
         p.initFlags = ((info->flags & F5LOW_FRAMES_FLAG_DEPTH_INVERTED) ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : 0u) |
                       ((info->flags & F5LOW_FRAMES_FLAG_MOTION_JITTERED) ? XEFG_SWAPCHAIN_INIT_FLAG_JITTERED_MV : 0u);
+        p.uiComposition = (info->flags & F5LOW_FRAMES_FLAG_UI_COMPOSITION) != 0;
         // the pack: an explicit one (folder, embedded), else built in memory from the player's libxess_fg.dll on the pack thread
         p.packDir = ExplicitPackDir();
         if (p.packDir.empty())

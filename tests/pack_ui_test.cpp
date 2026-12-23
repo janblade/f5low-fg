@@ -9,6 +9,7 @@
 // Part 3 - a tiny pack folder (host only, like pack_gridscale_test): roles resolve, HasPatch, SetPatchBits writes
 //   the dword, SetPass leaves it, a pack without the patch keeps the silent no-op, roles absent -> Role < 0
 //   (the generator then falls back to mode 1), and the two-frame bind form parses as it parsed before.
+// Part 5 - src/ui_rules.h: the frames API stays mode 1 without the host opt-in, the HDR10 UI texture format, AUTO on HDR10 (host only).
 // Part 4 - the FULL pack built in memory (needs libxess_fg.dll and f5low.dll as arguments; the recipe rides in
 // f5low.dll's resource 102, as in f5low.dll itself): the built pack's manifest carries the roles / binds /
 // patch in the SDR and the hdr\ part, the blend dispatch's rc43 dwords 14 and 16 are zero (the mask), the
@@ -21,6 +22,7 @@
 #include "../src/intel_file_source.h"
 #include "../src/recipe_json.h"
 #include "../src/xefg_pack.h"
+#include "../src/ui_rules.h"
 
 #include <cstdio>
 #include <cstring>
@@ -487,6 +489,30 @@ static void CheckBuilt(const std::wstring& libxess, const std::wstring& dllPath)
     }
 }
 
+// Part 5 - the UI composition decisions that need no GPU (src/ui_rules.h).
+static void CheckRules()
+{
+    using namespace xefgown;
+    // frames API: hudless alone never changes the mode; the host's opt-in and a pack with UI inputs do
+    CHECK(FramesUiMode(true, true, false) == 1, "frames: hudless given, host did not opt in -> mode 1");
+    CHECK(FramesUiMode(true, false, true) == 1, "frames: pack without UI inputs -> mode 1");
+    CHECK(FramesUiMode(false, true, true) == 1, "frames: no hudless -> mode 1");
+    CHECK(FramesUiMode(true, true, true) == 4, "frames: hudless + opt-in + UI inputs -> mode 4");
+    // UI texture format: HDR10 swap chain (family 3) takes only R8G8B8A8; 8-bit chains the same family
+    CHECK(UiTextureFamilyOk(1, 3), "HDR10: R8G8B8A8 UI ok");
+    CHECK(!UiTextureFamilyOk(3, 3), "HDR10: R10G10B10A2 UI refused");
+    CHECK(!UiTextureFamilyOk(2, 3), "HDR10: B8G8R8A8 UI refused");
+    CHECK(!UiTextureFamilyOk(0, 3), "HDR10: other format refused");
+    CHECK(UiTextureFamilyOk(1, 1) && UiTextureFamilyOk(2, 2), "SDR: same family ok");
+    CHECK(!UiTextureFamilyOk(2, 1) && !UiTextureFamilyOk(1, 2) && !UiTextureFamilyOk(3, 1), "SDR: other family refused");
+    CHECK(AutoUiMode(true, true, false) == 3 && AutoUiMode(true, false, false) == 4 && AutoUiMode(false, true, false) == 2 &&
+              AutoUiMode(false, false, false) == 1,
+          "AUTO on SDR as Intel");
+    CHECK(AutoUiMode(true, true, true) == 4 && AutoUiMode(true, false, true) == 4 && AutoUiMode(false, true, true) == 1 &&
+              AutoUiMode(false, false, true) == 1,
+          "AUTO on HDR10 never takes the UI texture modes");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -503,6 +529,7 @@ int wmain(int argc, wchar_t** argv)
     CheckRecipeMask(root / "recipe" / "i0" / "parts.json", true, "i0 parts.json");
     CheckRecipeMask(root / "recipe" / "i0" / "hdr" / "parts.json", false, "hdr parts.json");
     CheckMini();
+    CheckRules();
     if (argc >= 4)
         CheckBuilt(argv[2], argv[3]);
     else

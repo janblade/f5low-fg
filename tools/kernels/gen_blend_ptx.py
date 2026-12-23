@@ -417,7 +417,7 @@ p10b = fetch(10, x10, y10)
 p9b = fetch(9, x9, y9)
 U = rs(3)
 o5, add5 = ui_over(U, p9b, p8b, p9b[3])
-# the mask compares the UI-over-previous-frame colour U with slot 10
+# the mask compares the UI-over-the-HUD-less-colour (slot 8) colour U with slot 10
 k5 = dist_mask(U, p10b)
 nk = r()
 ptx("neg.ftz.f32", nk, k5)

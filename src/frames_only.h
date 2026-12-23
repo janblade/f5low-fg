@@ -31,6 +31,7 @@ public:
         uint32_t maxGen = 0;
         int gpuSm = 0;                                 // the NVIDIA GPU's compute capability (sm_NN as NN)
         uint32_t initFlags = 0;                        // XEFG_SWAPCHAIN_INIT_FLAG_*
+        bool uiComposition = false;                    // F5LOW_FRAMES_FLAG_UI_COMPOSITION: hudless makes UI mode 4
         std::string packDir;
         std::function<int(std::string*)> packPoll;     // 0 still being made, 1 ready, 2 failed (xefg_cuda.cpp PackPoll)
         std::function<std::string()> packFit;          // with a ready pack: "" when this GPU runs it, else why not
@@ -223,10 +224,11 @@ public:
                 return Bail(F5LOW_FRAMES_ERROR_UNSUPPORTED, in, out, "motion or depth needs the format conversion, which could not be made");
         }
         const bool bgra = IsBgra(fmt);
-        const uint32_t uiMode = in->hudless && pg->HasUiInputs() ? 4u : 1u;
-        if (in->hudless && !pg->HasUiInputs() && !warnedHud)
+        const uint32_t uiMode = FramesUiMode(in->hudless != 0, pg->HasUiInputs(), prm.uiComposition);
+        if (in->hudless && uiMode == 1 && !warnedHud)
         {
-            XLog("frames: hudless given, but the pack lacks the UI inputs - interpolating the finished picture");
+            XLog("frames: hudless given, but %s - interpolating the finished picture",
+                 !prm.uiComposition ? "UI composition is not enabled (F5LOW_FRAMES_FLAG_UI_COMPOSITION)" : "the pack lacks the UI inputs");
             warnedHud = true;
         }
         // The number of generated frames is decided here and is what is made, or nothing (every t depends on it).
@@ -364,6 +366,7 @@ public:
         initFlags = (initFlags & ~(XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH | XEFG_SWAPCHAIN_INIT_FLAG_JITTERED_MV)) |
                     ((flags & F5LOW_FRAMES_FLAG_DEPTH_INVERTED) ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : 0u) |
                     ((flags & F5LOW_FRAMES_FLAG_MOTION_JITTERED) ? XEFG_SWAPCHAIN_INIT_FLAG_JITTERED_MV : 0u);
+        prm.uiComposition = (flags & F5LOW_FRAMES_FLAG_UI_COMPOSITION) != 0;
         if (!Rebuild())
         {
             W = oW;
