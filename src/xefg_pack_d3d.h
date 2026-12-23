@@ -211,7 +211,14 @@ public:
                 read.clear();
             }
         };
+        std::vector<size_t> seq;
         for (size_t i = from; i < to && i < pack.disp.size(); ++i)
+            seq.push_back(i);
+#ifdef F5LOW_TUNING_TESTS
+        if (depSched && !stamps)
+            seq = DepOrder(from, (std::min)(to, pack.disp.size()));
+#endif
+        for (size_t i : seq)
         {
             const Dispatch& d = pack.disp[i];
             if (coldEach && i > from)
@@ -783,6 +790,149 @@ LOOP:
     std::map<std::string, Native> native;
     // The pack's own 'native' lines (Pack::natives) go into `native` at Build; false runs those kernels as PTX.
     bool packNatives = true;
+
+#ifdef F5LOW_TUNING_TESTS
+    // ---- dependency scheduling (build.ps1 -TuningTests only; XEFG_CUDA_GRAPHDEP=1, XEFG_CUDA_DEPDUMP=1) ----
+    // Per dispatch: the resources it reads (SRV binds, both frames of a two-frame bind, UAV binds too: a UAV may be read) and
+    // writes (UAV binds, clears). A native (Intel DXBC) dispatch is `full`: it depends on everything before it and everything
+    // after depends on it (its own transitions and padded layouts are not modelled).
+    struct DepInfo
+    {
+        std::set<int> r, w;
+        bool full = false;
+    };
+    bool depSched = false;
+    std::map<std::pair<size_t, size_t>, std::vector<size_t>> depOrder;
+    DepInfo DepOf(size_t i) const
+    {
+        const Dispatch& d = pack.disp[i];
+        DepInfo x;
+        x.full = natives[d.kernel].pso != nullptr;
+        for (const Clear& c : d.clears)
+            x.w.insert(c.res);
+        for (const Bind& b : d.binds)
+        {
+            for (int rr : { b.res, b.byT[0], b.byT[1] })
+                if (rr >= 0)
+                {
+                    x.r.insert(rr);
+                    if (b.slot >= 32)
+                        x.w.insert(rr);
+                }
+        }
+        return x;
+    }
+    static bool Hazard(const DepInfo& a, const DepInfo& b)      // a runs before b in the manifest
+    {
+        if (a.full || b.full)
+            return true;
+        for (int r : a.w)
+            if (b.r.count(r) || b.w.count(r))
+                return true;
+        for (int r : a.r)
+            if (b.w.count(r))
+                return true;
+        return false;
+    }
+    // levels of dispatches [from, to): 1 + the highest level of an earlier dispatch it has a hazard with
+    std::vector<int> DepLevels(size_t from, size_t to, std::vector<std::vector<size_t>>* preds = nullptr) const
+    {
+        std::vector<DepInfo> in;
+        for (size_t i = from; i < to; ++i)
+            in.push_back(DepOf(i));
+        std::vector<int> lv(in.size(), 0);
+        if (preds)
+            preds->assign(in.size(), {});
+        for (size_t b = 0; b < in.size(); ++b)
+            for (size_t a = 0; a < b; ++a)
+                if (Hazard(in[a], in[b]))
+                {
+                    lv[b] = (std::max)(lv[b], lv[a] + 1);
+                    if (preds)
+                        (*preds)[b].push_back(from + a);
+                }
+        return lv;
+    }
+    std::vector<size_t> DepOrder(size_t from, size_t to)
+    {
+        auto it = depOrder.find({ from, to });
+        if (it != depOrder.end())
+            return it->second;
+        const std::vector<int> lv = DepLevels(from, to);
+        std::vector<size_t> o;
+        for (size_t i = from; i < to; ++i)
+            o.push_back(i);
+        std::stable_sort(o.begin(), o.end(), [&](size_t a, size_t b) { return lv[a - from] < lv[b - from]; });
+        return depOrder[{ from, to }] = o;
+    }
+    // UAV barriers Record would insert for this order (its need() rule)
+    int BarriersFor(const std::vector<size_t>& seq) const
+    {
+        std::set<int> wrote, read;
+        int n = 0;
+        auto need = [&](int r, bool writes) {
+            if (wrote.count(r) || (writes && read.count(r)))
+            {
+                ++n;
+                wrote.clear();
+                read.clear();
+            }
+        };
+        for (size_t i : seq)
+        {
+            const Dispatch& d = pack.disp[i];
+            for (const Clear& c : d.clears)
+            {
+                need(c.res, true);
+                wrote.insert(c.res);
+            }
+            for (const Bind& b : d.binds)
+                need(b.res, b.slot >= 32);
+            for (const Bind& b : d.binds)
+                (b.slot >= 32 ? wrote : read).insert(b.res);
+        }
+        return n + (wrote.empty() ? 0 : 1);
+    }
+    void DepDump()
+    {
+        const size_t split = pack.FindSplit(), n = pack.disp.size();
+        for (int part = 0; part < 2; ++part)
+        {
+            const size_t a = part ? split : 0, b = part ? n : (split ? split : n);
+            if (a >= b)
+                continue;
+            std::vector<std::vector<size_t>> preds;
+            const std::vector<int> lv = DepLevels(a, b, &preds);
+            size_t edges = 0;
+            int maxLv = 0;
+            for (size_t k = 0; k < preds.size(); ++k)
+                edges += preds[k].size(), maxLv = (std::max)(maxLv, lv[k]);
+            KLog("dep %s: dispatches %zu..%zu, %zu hazard pairs (a chain has %zu), %d levels", part ? "tail" : "head", a, b - 1, edges, (b - a) * (b - a - 1) / 2, maxLv + 1);
+            for (size_t i = a; i < b; ++i)
+            {
+                const DepInfo x = DepOf(i);
+                std::string rs, ws, ps;
+                for (int r : x.r)
+                    rs += pack.res[r].id + " ";
+                for (int r : x.w)
+                    ws += pack.res[r].id + " ";
+                for (size_t p : preds[i - a])
+                    ps += std::to_string(p) + " ";
+                KLog("dep %zu L%d %s%s R[%s] W[%s] after[%s]", i, lv[i - a], pack.kernels[pack.disp[i].kernel].file.c_str(), x.full ? " (native, full)" : "", rs.c_str(), ws.c_str(), ps.c_str());
+            }
+            std::vector<size_t> id;
+            for (size_t i = a; i < b; ++i)
+                id.push_back(i);
+            std::vector<int> cnt(maxLv + 1, 0);
+            for (int l : lv)
+                ++cnt[l];
+            std::string w;
+            for (int c : cnt)
+                w += std::to_string(c) + " ";
+            KLog("dep %s: barriers now %d, in level order %d, dispatches per level [%s]", part ? "tail" : "head", BarriersFor(id), BarriersFor(DepOrder(a, b)), w.c_str());
+        }
+    }
+#endif
 
 private:
     int lastCopies = 0;
@@ -1424,6 +1574,14 @@ TAIL:
             else
                 StartCorun(static_cast<unsigned>(mb));
         }
+#endif
+#ifdef F5LOW_TUNING_TESTS
+        depSched = TestEnv("XEFG_CUDA_GRAPHDEP") == "1";
+        depOrder.clear();
+        if (depSched)
+            KLog("XEFG_CUDA_GRAPHDEP=1: dispatches run in dependency-level order (a barrier only where a hazard remains)");
+        if (TestEnv("XEFG_CUDA_DEPDUMP") == "1")
+            DepDump();
 #endif
         if (TestEnv("XEFG_CUDA_DUMPGRIDS") == "1")
             for (size_t i = 0; i < pack.disp.size(); ++i)
