@@ -57,6 +57,11 @@ typedef enum F5LowFramesResult
 // rebuilds). Without them the first Generate with other values waits for a rebuild.
 #define F5LOW_FRAMES_FLAG_DEPTH_INVERTED 0x2u  // F5LowFramesInput::depthInverted will be 1
 #define F5LOW_FRAMES_FLAG_MOTION_JITTERED 0x4u // F5LowFramesInput::motionJittered will be 1
+// UI composition: F5LowFramesInput::hudless is used (UI mode 4: the HUD-less colour is interpolated, the finished picture is the back buffer
+// and the generated frames take the UI and everything drawn after the HUD-less capture from it). Without this flag hudless is ignored (mode 1,
+// the whole finished picture is interpolated). Only for hosts whose HUD-less colour is the finished picture minus the UI alone: a host that
+// applies anything else after the capture (upscaling look, Neural Rendering, sharpening, LUT) puts the whole picture in the mask.
+#define F5LOW_FRAMES_FLAG_UI_COMPOSITION 0x8u
 
 typedef struct F5LowFramesCreateInfo
 {

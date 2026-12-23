@@ -57,6 +57,7 @@
 #include "oob_driver.h"
 #include "pace_sched.h"
 #include "timer_raise.h"
+#include "ui_rules.h"
 #include "wait_bound.h"
 #include "xefg_interop.h"
 #include "xefg_convert_cs.h"
@@ -1477,6 +1478,13 @@ public:
             const bool camCut = CameraCut();
             j.reset = constants.resetHistory != 0;
             j.cut = camCut && !j.reset;
+            // cur takes the HUD-less colour in modes 3-5 and the app's frame otherwise: when that changes between two frames the pair
+            // is a picture with the HUD next to one without (a tag that came or went), so this frame is shown in place of its
+            // generated ones, like a camera cut (the next pair is of one kind again).
+            if (j.usable && lastUsable && !j.reset && j.hudless != lastHudless)
+                j.cut = true;
+            if (j.usable)
+                lastHudless = j.hudless;
             j.jitter[0] = constants.jitterOffsetX;
             j.jitter[1] = constants.jitterOffsetY;
             j.mvs[0] = constants.motionVectorScaleX;
@@ -5417,22 +5425,32 @@ private:
             return 1;
         uint32_t m = static_cast<uint32_t>(initParams.uiMode);
         if (m == XEFG_SWAPCHAIN_UI_MODE_AUTO)
-            m = hud && ui ? 3 : hud ? 4 : ui ? 2 : 1;
+        {
+            // The blend kernel puts the 8-bit UI over the colour without a transfer curve: on HDR10 (PQ) AUTO keeps to the modes
+            // without the UI texture (tools/kernels/gen_blend_ptx.py); an explicit mode is taken as set.
+            const bool hdr = IsHdr10(scDesc.Format);
+            m = AutoUiMode(hud, ui, hdr);
+            if (hdr && ui && !warnedUiHdr)
+            {
+                XLog("present: HDR10 swap chain - UI composition AUTO does not blend the UI texture (the kernel has no PQ conversion for it), using mode %u", m);
+                warnedUiHdr = true;
+            }
+        }
         const bool needHud = m >= 3, needUi = m == 2 || m == 3 || m == 5;
         if (m > 5 || (needHud && !hud) || (needUi && !ui))
         {
-            if (!warnedUi)
-                XLog("present: UI mode %u needs %s, not tagged this frame - no generated frames (as Intel)", m,
+            if (!warnedUiMissing)
+                XLog("present: UI mode %u needs %s, not tagged or refused (see the tag line) - no generated frames (as Intel)", m,
                      m > 5 ? "a mode XeFG has" : needHud && !hud && needUi && !ui ? "HUD-less colour and a UI texture"
                                                : needHud && !hud                  ? "HUD-less colour" : "a UI texture");
-            warnedUi = true;
+            warnedUiMissing = true;
             return 0;
         }
         if (m >= 2 && !pg->HasUiInputs())
         {
-            if (!warnedUi)
+            if (!warnedUiPack)
                 XLog("present: UI mode %u, but the pack lacks the UI inputs (tools/pack_ui.py) - interpolating everything", m);
-            warnedUi = true;
+            warnedUiPack = true;
             return 1;
         }
         return m;
@@ -5671,7 +5689,7 @@ private:
         // follows the swap chain), an 8-bit UI texture has its byte order. Motion vectors and depth have their format decided above.
         const int fam = ColourFamily(d.Format), scFam = ColourFamily(scDesc.Format);
         const bool family = rd.type == XEFG_SWAPCHAIN_RES_HUDLESS_COLOR ? fam == scFam
-                            : rd.type == XEFG_SWAPCHAIN_RES_UI           ? fam != 0 && (scFam == 3 || fam == scFam)
+                            : rd.type == XEFG_SWAPCHAIN_RES_UI           ? UiTextureFamilyOk(fam, scFam)
                                                                          : true;
         if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 || !tb || tb != pr.texel || !fits || !inTex || !family)
         {
@@ -5930,9 +5948,10 @@ private:
     // Set by the presenter thread after a rebuild (RebuildForSizes), read under mu by the application's threads.
     std::atomic<bool> built { false };
     bool failed = false, haveMv = false, haveDepth = false, hudless = false, haveUi = false, warnedSize = false,
-         warnedPresent = false, warnedUi = false;
+         warnedPresent = false, warnedUiMissing = false, warnedUiPack = false, warnedUiHdr = false;
     bool inFullscreen = false;      // the real swap chain is in exclusive fullscreen: no generation
     bool hasPrev = false;                   // presenter: prev holds the previous app frame
+    bool lastHudless = false;               // app thread: the previous usable frame's cur was the HUD-less colour
     bool lastUsable = false;                // app thread: the previous frame could take part in generation
     uint32_t goodRun[8] {};
     uint64_t goodRunFrame[8] {};

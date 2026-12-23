@@ -135,6 +135,14 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           ./tests/build_dlssg_own_test.ps1 -VsPath $vs
 
+      # The UI composition inputs of the i0 pack (the recipe's ui / backbuffer roles, the ui_mode patch, the blend
+      # dispatch's rebinding and the rc43 mask) on the host and a tiny pack: no GPU, no player file
+      - name: Pack UI inputs test
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          ./tests/build_pack_ui_test.ps1 -VsPath $vs
+
       # The motion / depth format conversion (src/xefg_convert.hlsl, every kind against exact values) on WARP and the format table
       # (src/xefg_formats.h): no NVIDIA GPU, no pack
       - name: Format conversion test

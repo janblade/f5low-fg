@@ -11,9 +11,12 @@
 #
 # Slots: 0 = the U-Net output (16 int8 per texel, half resolution, read as 16 raw bytes), 5 = weights (raw buffer,
 # 16 bytes per row, 5 rows for each of the 4 sub-pixel positions), 6 / 7 = scale / bias (raw buffers, one float per
-# position and channel, rows of 16 bytes), 1..4 = reconstructed images, 8 = previous frame, 9 = UI with alpha,
-# 10 = UI colour, 11 / 12 = the two frames of the motion-free blend (all textures read through the texture object at
-# +40 of the slot), 32 = the output (base address +0, size +16 w, +20 h, +24 d, texel size +28, pitch +36).
+# position and channel, rows of 16 bytes), 1..4 = reconstructed images, 8 = the HUD-less colour (the reference the
+# modes 4 and 5 distance masks compare against slot 10), 9 = UI with alpha, 10 = the back buffer, 11 / 12 = the two
+# frames of the motion-free blend (all textures read through the texture object at +40 of the slot), 32 = the
+# output (base address +0, size +16 w, +20 h, +24 d, texel size +28, pitch +36). The slot labels follow Intel's
+# tables (libxess-weights tools/XEFG_SETTINGS.md "UI composition": t8 = HUD-less colour, t9 = UI texture,
+# t10 = back buffer); an earlier revision of this header mislabelled 8 "previous frame" and 10 "UI colour".
 #
 # Constant buffer (5 registers, 18 dwords): r0.xy = origin of slot 10, r0.zw = origin of slot 9, r1.xy = origin of
 # slot 8, r1.zw = origin of slots 11 and 12 (each added to the thread's pixel), r2.xy = origin of the output pixel,
@@ -414,7 +417,7 @@ p10b = fetch(10, x10, y10)
 p9b = fetch(9, x9, y9)
 U = rs(3)
 o5, add5 = ui_over(U, p9b, p8b, p9b[3])
-# the mask compares the UI-over-previous-frame colour U with slot 10
+# the mask compares the UI-over-the-HUD-less-colour (slot 8) colour U with slot 10
 k5 = dist_mask(U, p10b)
 nk = r()
 ptx("neg.ftz.f32", nk, k5)

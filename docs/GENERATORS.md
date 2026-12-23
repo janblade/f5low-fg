@@ -465,8 +465,9 @@ pacing and hands over one app frame at a time; f5low writes the 1 to 5 in-betwee
   (`PreparePass`, `RecordPassInto`, `SwapInputsBgra`), built the first time for the context's sizes through `GenBuild::firstSizes`.
 - **Inputs**: motion R16G16_FLOAT as it is, the other formats of `src/xefg_formats.h` through the conversion; depth likewise (a region of a depth-stencil
   texture through the conversion). Motion and depth go straight into the pack's buffers, no staging set (the context's queue is their only user).
-  `hudless`, when the pack has the UI inputs, makes UI mode 4 (hudless interpolated, the finished picture as the output layer's back buffer), else it is
-  ignored with one log line. `depthInverted`, `motionJittered` and the motion size pick the pack's variant and size: a frame with other values rebuilds
+  `hudless` is ignored (mode 1, one log line) unless the host sets `F5LOW_FRAMES_FLAG_UI_COMPOSITION` at create / resize and the pack has the UI inputs: then it
+  makes UI mode 4 (hudless interpolated, the finished picture as the output layer's back buffer). Only for a host whose HUD-less colour is the finished
+  picture minus the UI alone (anything applied after the capture puts the whole picture in the mask). `depthInverted`, `motionJittered` and the motion size pick the pack's variant and size: a frame with other values rebuilds
   the generator (about 0.2 s; that `Generate` waits for the GPU and makes no frames). The render size is baked into the pack's kernels and buffers, so a
   smaller motion area is another pack, not a sub-rect of a bigger one; it must not exceed the display size. The camera fields are not used (the XeFG
   path does not use them either).

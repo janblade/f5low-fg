@@ -68,6 +68,16 @@
 //   REPRO_FS=1      exclusive fullscreen from a third of the frames on until two thirds (SetFullscreenState + ResizeBuffers)
 //   REPRO_RECREATE_GEN=name  with REPRO_RECREATE_AT: F5LOW_GENERATOR is set to name before the new context is made
 //                   (own <-> dlssg without a restart)
+//   REPRO_UI=m      UI composition (default off: nothing below changes anything): a static UI (a crosshair, a text-like block and a
+//                   half-transparent badge, ui_pixel below) is composited over the moving picture in the back buffer, the HUD-less
+//                   colour (the picture without the UI) and the UI texture are tagged each frame as the mode needs them, UI mode m
+//                   (0 AUTO, 1 none, 2 back buffer + UI texture, 3 HUD-less + UI texture, 4 back buffer + HUD-less, 5 all three) is
+//                   given at init and xefgSwapChainSetUiCompositionState ENABLED is called. tests/ui_check.ps1 / ui_check.py use it.
+//   REPRO_UI_TAGS=hu  with REPRO_UI: which of the two are tagged (h HUD-less colour, u UI texture, - none); default = what mode m needs
+//   REPRO_UI_DRAW=0|1  draw the UI into the back buffer (default 1 with REPRO_UI; 1 alone = the UI baked in, nothing tagged, composition
+//                   off: the plain interpolation of a picture with the UI in it)
+//   REPRO_UI_STRAIGHT=1  the UI texture holds straight (not premultiplied) alpha, and init flag UITEXTURE_NOT_PREMUL_ALPHA is set
+//   REPRO_UI_DUMP=path  writes <path>.ui.bin (the UI texture as tagged, tightly packed R8G8B8A8) once at the start
 //   Generator=dlssg: F5LOW_SINK_STATS=1 (the DLL logs the sink's statistics to f5low.log when the context is destroyed) and
 //                   SINK_PROBE=1 (reads row 540 of every frame shown: the moving bar's steps say whether frames are in order)
 // Exit code: 0 ok, 1 setup failed, 2 debug-layer messages, 3 a Present failed / the device was removed.
@@ -85,6 +95,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include <xefg_swapchain.h>
@@ -193,6 +205,76 @@ static int EnvInt(const char* name, int def)
 {
     char v[16] = {};
     return GetEnvironmentVariableA(name, v, sizeof(v)) ? atoi(v) : def;
+}
+
+// ---- REPRO_UI: the test UI ------------------------------------------------------------------------------------------------------
+// The UI as straight (not premultiplied) 8-bit colour + alpha at output pixel (x, y) of a w x h picture; a == 0 where there is none.
+// All elements sit within 200 px of the centre column, where the moving bar (REPRO_BAR) passes: the UI is over changing picture.
+static void UiPixel(UINT x, UINT y, UINT w, UINT h, uint8_t out[4])
+{
+    out[0] = out[1] = out[2] = out[3] = 0;
+    const int cx = static_cast<int>(w / 2), cy = static_cast<int>(h / 2), ix = static_cast<int>(x), iy = static_cast<int>(y);
+    // crosshair: four 3-px-thick white arms with a gap, and a half-transparent red dot in the middle
+    const int dx = ix - cx, dy = iy - cy;
+    const bool armH = std::abs(dy) <= 1 && std::abs(dx) >= 8 && std::abs(dx) <= 28;
+    const bool armV = std::abs(dx) <= 1 && std::abs(dy) >= 8 && std::abs(dy) <= 28;
+    if (armH || armV)
+    {
+        out[0] = out[1] = out[2] = out[3] = 255;
+        return;
+    }
+    if (std::abs(dx) <= 2 && std::abs(dy) <= 2)
+    {
+        out[0] = 255;
+        out[3] = 128;
+        return;
+    }
+    // a text-like block at the top: dark 40% plate with ragged white bars
+    const int bx = ix - (cx - 180), by = iy - 60;
+    if (bx >= 0 && bx < 360 && by >= 0 && by < 72)
+    {
+        const bool bar = (bx % 6) < 3 && by >= 8 && by < 8 + 24 + (bx / 6) % 5 * 6;
+        if (bar)
+        {
+            out[0] = out[1] = out[2] = out[3] = 255;
+            return;
+        }
+        out[3] = 102;
+        return;
+    }
+    // a soft edge: a ramp whose alpha runs 0 .. 255 over 256 px
+    const int rx = ix - (cx - 128), ry = iy - 160;
+    if (rx >= 0 && rx < 256 && ry >= 0 && ry < 16)
+    {
+        out[1] = 200;
+        out[2] = 255;
+        out[3] = static_cast<uint8_t>(rx);
+        return;
+    }
+    // an orange badge at the bottom, 63% opaque
+    const int gx = ix - (cx - 110), gy = iy - (static_cast<int>(h) - 120);
+    if (gx >= 0 && gx < 220 && gy >= 0 && gy < 60)
+    {
+        out[0] = 255;
+        out[1] = 160;
+        out[2] = 0;
+        out[3] = 160;
+    }
+}
+// What the test writes into a swap chain / HUD-less texel: R8G8B8A8, or R10G10B10A2 (the same 8-bit values widened) for REPRO_HDR.
+static void PutColour(bool tenBit, int r, int g, int b, uint8_t* t)
+{
+    if (!tenBit)
+    {
+        t[0] = static_cast<uint8_t>(r);
+        t[1] = static_cast<uint8_t>(g);
+        t[2] = static_cast<uint8_t>(b);
+        t[3] = 255;
+        return;
+    }
+    const auto w10 = [](int v) { return static_cast<uint32_t>((v << 2) | (v >> 6)); };
+    const uint32_t px = w10(r) | (w10(g) << 10) | (w10(b) << 20) | (3u << 30);
+    memcpy(t, &px, 4);
 }
 
 // ---- REPRO_MVFMT / REPRO_DEPTHFMT: the inputs in another DXGI format -------------------------------------------------------
@@ -459,6 +541,26 @@ int main(int argc, char** argv)
     const bool gbv = EnvInt("REPRO_GBV", 0) == 1, noIdle = EnvInt("REPRO_NOIDLE", 0) == 1, toggle = EnvInt("REPRO_TOGGLE", 0) == 1;
     const bool removeDevice = EnvInt("REPRO_REMOVE", 0) == 1, resizeBuf = EnvInt("REPRO_RESIZEBUF", 0) == 1;
     const bool bar = EnvInt("REPRO_BAR", 0) == 1;
+    // REPRO_UI (see the header): -1 = off, today's run unchanged
+    const int uiModeEnv = EnvInt("REPRO_UI", -1);
+    const bool uiOn = uiModeEnv >= 0 && uiModeEnv <= XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE;
+    const bool uiDraw = EnvInt("REPRO_UI_DRAW", uiOn ? 1 : 0) == 1;
+    const bool uiStraight = EnvInt("REPRO_UI_STRAIGHT", 0) == 1;
+    bool tagHud = false, tagUi = false;
+    if (uiOn)
+    {
+        char tg[16] = {};
+        if (GetEnvironmentVariableA("REPRO_UI_TAGS", tg, sizeof(tg)))
+        {
+            tagHud = strchr(tg, 'h') != nullptr;
+            tagUi = strchr(tg, 'u') != nullptr;
+        }
+        else
+        {
+            tagHud = uiModeEnv == 0 || uiModeEnv >= 3;
+            tagUi = uiModeEnv == 0 || uiModeEnv == 2 || uiModeEnv == 3 || uiModeEnv == 5;
+        }
+    }
     const int resizeEvery = EnvInt("REPRO_RESIZE_EVERY", 0);
     const UINT syncInterval = static_cast<UINT>((std::max)(0, (std::min)(4, EnvInt("REPRO_SYNC", 0))));
     const bool fsTest = EnvInt("REPRO_FS", 0) == 1;
@@ -543,6 +645,7 @@ int main(int argc, char** argv)
     LOADFN(dll, xefgSwapChainD3D12TagFrameResource);
     LOADFN(dll, xefgSwapChainTagFrameConstants);
     LOADFN(dll, xefgSwapChainSetEnabled);
+    LOADFN(dll, xefgSwapChainSetUiCompositionState);
     LOADFN(dll, xefgSwapChainSetNumInterpolatedFrames);
     LOADFN(dll, xefgSwapChainGetProperties);
     LOADFN(dll, xefgSwapChainGetLastPresentStatus);
@@ -662,7 +765,8 @@ int main(int argc, char** argv)
     }
 
     // REPRO_INITFLAGS=n: other init flags (0 = depth not inverted: the pack's other flag-set modules run)
-    const uint32_t initFlags = static_cast<uint32_t>(EnvInt("REPRO_INITFLAGS", XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH)); // the game's 0x1
+    const uint32_t initFlags = static_cast<uint32_t>(EnvInt("REPRO_INITFLAGS", XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH)) | // the game's 0x1
+                               (uiOn && uiStraight ? XEFG_SWAPCHAIN_INIT_FLAG_UITEXTURE_NOT_PREMUL_ALPHA : 0u);
     // REPRO_OS_ORDER=1: OptiScaler's real order - CreateContext, SetLatencyReduction, InitFromSwapChainDesc, no BuildPipelines
     // (the first build is the DLL's, started by InitFromSwapChainDesc), frames at once; the run does not wait for the generator
     const bool osOrder = EnvInt("REPRO_OS_ORDER", 0) == 1;
@@ -756,6 +860,8 @@ int main(int argc, char** argv)
     xefg_swapchain_d3d12_init_params_t ip {};
     ip.initFlags = initFlags;
     ip.maxInterpolatedFrames = XEFG_SWAPCHAIN_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES;
+    if (uiOn)
+        ip.uiMode = static_cast<xefg_swapchain_ui_mode_t>(uiModeEnv);
     auto r = xefgSwapChainD3D12InitFromSwapChainDesc(h, wnd, &sd, nullptr, g_q, fac, &ip);
     printf("InitFromSwapChainDesc %ux%u 3 buffers FLIP_SEQUENTIAL flags 0x840: %d\n", sd.Width, sd.Height, r);
     IDXGISwapChain4* sc = nullptr;
@@ -818,9 +924,46 @@ int main(int argc, char** argv)
             EncodeDepth(depthDf, d, t);
         });
     }
+    // REPRO_UI: the HUD-less colour (the swap chain's format) and the UI texture (R8G8B8A8, premultiplied or straight alpha), output-sized
+    ID3D12Resource* hudTex = nullptr;
+    ID3D12Resource* uiTex = nullptr;
+    const bool tenBit = sd.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (uiOn)
+    {
+        hudTex = Texture(sd.Width, sd.Height, sd.Format, D3D12_RESOURCE_FLAG_NONE);
+        uiTex = Texture(sd.Width, sd.Height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        if (!hudTex || !uiTex)
+        {
+            printf("REPRO_UI: the UI textures could not be created\n");
+            return 1;
+        }
+        std::vector<uint8_t> uiBytes(static_cast<size_t>(sd.Width) * sd.Height * 4);
+        Fill(cl, uiTex, 4, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+             [&uiBytes, uiStraight, &sd](UINT x, UINT y, uint8_t* t) {
+                 uint8_t p[4];
+                 UiPixel(x, y, sd.Width, sd.Height, p);
+                 for (int c = 0; c < 3; ++c)
+                     t[c] = uiStraight ? p[c] : static_cast<uint8_t>((p[c] * p[3] + 127) / 255);
+                 t[3] = p[3];
+                 memcpy(&uiBytes[(static_cast<size_t>(y) * sd.Width + x) * 4], t, 4);
+             });
+        // the HUD-less texture is filled each frame (first from COMMON)
+        if (char dump[MAX_PATH]; GetEnvironmentVariableA("REPRO_UI_DUMP", dump, sizeof(dump)))
+        {
+            FILE* f = nullptr;
+            if (!fopen_s(&f, (std::string(dump) + ".ui.bin").c_str(), "wb") && f)
+            {
+                fwrite(uiBytes.data(), 1, uiBytes.size(), f);
+                fclose(f);
+            }
+        }
+        printf("UI composition: mode %d, UI drawn %d, tags: HUD-less %d, UI %d, %s alpha: SetUiCompositionState %d\n", uiModeEnv, uiDraw, tagHud, tagUi,
+               uiStraight ? "straight" : "premultiplied", xefgSwapChainSetUiCompositionState(h, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED));
+    }
     cl->Close();
     g_q->ExecuteCommandLists(1, ls);
     Idle();
+    bool hudFilled = false;
 
     // REPRO_NOIDLE: one allocator per frame in flight, its fence value and the uploads its list reads.
     ID3D12CommandAllocator* ring[3] = { al, nullptr, nullptr };
@@ -901,22 +1044,64 @@ int main(int argc, char** argv)
             printf("frame %d: the motion vectors are now in format %d (scale %g)\n", frame, f2, mvScale);
         }
         const UINT barX = static_cast<UINT>(frame * 12) % sd.Width;
-        Fill(cl, bb, 4, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT, [frame, bar, barX](UINT x, UINT y, uint8_t* t) {
-            if (bar)
-            {
-                const bool in = x >= barX && x < barX + 120;
-                t[0] = in ? 230 : 26;
-                t[1] = in ? 204 : 30;
-                t[2] = in ? 51 : 38;
+        if (!uiOn && !uiDraw)
+            Fill(cl, bb, 4, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT, [frame, bar, barX](UINT x, UINT y, uint8_t* t) {
+                if (bar)
+                {
+                    const bool in = x >= barX && x < barX + 120;
+                    t[0] = in ? 230 : 26;
+                    t[1] = in ? 204 : 30;
+                    t[2] = in ? 51 : 38;
+                    t[3] = 255;
+                    return;
+                }
+                const UINT s = x + static_cast<UINT>(frame) * 4;
+                t[0] = static_cast<uint8_t>(s);
+                t[1] = static_cast<uint8_t>(y);
+                t[2] = static_cast<uint8_t>((s >> 3) ^ (y >> 3));
                 t[3] = 255;
-                return;
+            });
+        else
+        {
+            // REPRO_UI / REPRO_UI_DRAW: the same picture (tenBit: widened to R10G10B10A2), the UI over it in the back buffer, the picture
+            // without it in the HUD-less texture
+            const auto scene = [frame, bar, barX](UINT x, UINT y, int c[3]) {
+                if (bar)
+                {
+                    const bool in = x >= barX && x < barX + 120;
+                    c[0] = in ? 230 : 26;
+                    c[1] = in ? 204 : 30;
+                    c[2] = in ? 51 : 38;
+                    return;
+                }
+                const UINT s = x + static_cast<UINT>(frame) * 4;
+                c[0] = static_cast<uint8_t>(s);
+                c[1] = static_cast<uint8_t>(y);
+                c[2] = static_cast<uint8_t>((s >> 3) ^ (y >> 3));
+            };
+            Fill(cl, bb, 4, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT, [&](UINT x, UINT y, uint8_t* t) {
+                int c[3];
+                scene(x, y, c);
+                if (uiDraw)
+                {
+                    uint8_t p[4];
+                    UiPixel(x, y, sd.Width, sd.Height, p);
+                    for (int k = 0; k < 3; ++k)
+                        c[k] = (p[k] * p[3] + c[k] * (255 - p[3]) + 127) / 255;
+                }
+                PutColour(tenBit, c[0], c[1], c[2], t);
+            });
+            if (uiOn)
+            {
+                Fill(cl, hudTex, 4, hudFilled ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [&](UINT x, UINT y, uint8_t* t) {
+                         int c[3];
+                         scene(x, y, c);
+                         PutColour(tenBit, c[0], c[1], c[2], t);
+                     });
+                hudFilled = true;
             }
-            const UINT s = x + static_cast<UINT>(frame) * 4;
-            t[0] = static_cast<uint8_t>(s);
-            t[1] = static_cast<uint8_t>(y);
-            t[2] = static_cast<uint8_t>((s >> 3) ^ (y >> 3));
-            t[3] = 255;
-        });
+        }
         // How long each call takes around the switch on (frames framesOff - 1 .. framesOff + 3): where a DLL blocks.
         const bool timeIt = frame >= framesOff - 1 && frame <= framesOff + 3;
         auto ms = [](LARGE_INTEGER a) {
@@ -940,6 +1125,21 @@ int main(int argc, char** argv)
             const int tagDepth = xefgSwapChainD3D12TagFrameResource(h, cl, static_cast<uint32_t>(frame), &rd);
             if (frame == framesOff || frame == framesOff + 1)
                 printf("frame %d: TagFrameResource motion %d, depth %d\n", frame, tagMv, tagDepth);
+            for (const auto& [want, type, res] : { std::tuple<bool, xefg_swapchain_resource_type_t, ID3D12Resource*> { tagHud, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR, hudTex },
+                                                  { tagUi, XEFG_SWAPCHAIN_RES_UI, uiTex } })
+            {
+                if (!want)
+                    continue;
+                xefg_swapchain_d3d12_resource_data_t ud {};
+                ud.validity = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+                ud.incomingState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                ud.resourceSize = { sd.Width, sd.Height };
+                ud.type = type;
+                ud.pResource = res;
+                const int rc = xefgSwapChainD3D12TagFrameResource(h, cl, static_cast<uint32_t>(frame), &ud);
+                if (frame == framesOff || frame == framesOff + 1)
+                    printf("frame %d: TagFrameResource %s %d\n", frame, type == XEFG_SWAPCHAIN_RES_UI ? "UI" : "HUD-less", rc);
+            }
             if (timeIt)
                 printf("frame %d: tags took %.2f ms\n", frame, ms(t0));
         };

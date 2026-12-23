@@ -163,6 +163,8 @@ resource R158 raw 320 init ../data/R158.bin
 resource R159 raw 80 init ../data/R159.bin
 resource R160 raw 80 init ../data/R160.bin
 resource R161 tex {OW} {OH} 1 24 4
+resource R162 tex {OW} {OH} 1 28 4
+resource R163 tex {OW} {OH} 1 24 4
 role frame_prev R0
 role frame_cur R1
 role motion R96
@@ -170,6 +172,8 @@ role depth R97
 role noise R109
 role output R161
 role depth_prev R4
+role ui R162
+role backbuffer R163
 kernel 0 @k00_prep.ptx 8 8 1
 kernel 1 @k01_depth_down.ptx 8 8 1
 kernel 2 @k02_stem_a_18.ptx 8 8 1
@@ -812,6 +816,12 @@ dispatch 29 {ceil(OW/32)} {ceil(OH/64)} 1   # 42 per-t
   set 0 0 i {ceil(OW/2)}
   set 0 1 i {ceil(OH/2)}
 dispatch 31 {ceil(AW/8)} {ceil(AH/8)} 1   # 43 per-t
+  # The UI composition inputs (the libxess-weights tools/pack_ui.py precedent). Slot 8 = the HUD-less reference:
+  # a plain frame_cur bind, NOT the captured two-frame "R0 24 R1" form. The two-frame form samples frame_prev
+  # while t < 0.5, but mode 4 (the distance mask between slots 8 and 10) and mode 5 need THIS frame's HUD-less
+  # at every t, and CopyFrame stages the HUD-less colour into frame_cur (role frame_cur) in modes 3-5.
+  # Slot 9 = the UI texture (role ui R162), slot 10 = the back buffer (role backbuffer R163). The kernel reads
+  # the three only in modes 2-5 (mode 1 reads none of them), so the bindings only serve modes 2-5.
   bind 0 R154 3
   bind 1 R101 24
   bind 2 R102 24
@@ -821,9 +831,9 @@ dispatch 31 {ceil(AW/8)} {ceil(AH/8)} 1   # 43 per-t
   bind 6 R159 0
   bind 7 R160 0
   bind 32 R161 24
-  bind 8 R0 24 R1
-  bind 9 R0 24 R1
-  bind 10 R0 24 R1
+  bind 8 R1 24
+  bind 9 R162 28
+  bind 10 R163 24
   bind 11 R0 24
   bind 12 R1 24
   cb 0 ../data/rc43.bin
@@ -842,4 +852,5 @@ dispatch 31 {ceil(AW/8)} {ceil(AH/8)} 1   # 43 per-t
   set 0 12 i {AW}
   set 0 13 i {AH}
   set 0 17 i {ceil(OW/2)}
+  patch 0 14 ui_mode
   patch 0 16 pass_index
