@@ -1086,6 +1086,11 @@ private:
         if (printRegs)
             if (const char* u = strstr(info, "used "))
                 printf("  %-28s %.*s\n", name.c_str(), static_cast<int>(strcspn(u, "\r\n")), u);
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_REGS=1: every kernel's registers / shared memory as the JIT reports them, into the log
+        if (TestEnv("XEFG_CUDA_REGS") == "1")
+            if (const char* u = strstr(info, "used "))
+                KLog("regs %-28s %.*s", name.c_str(), static_cast<int>(strcspn(u, "\r\n")), u);
+#endif
         // Registers are capped in some kernels (.maxnreg in the generated PTX, measured against one compiler): a driver whose compiler
         // then spills to local memory makes that kernel slower, with the same results. Say so in the log, once per kernel.
         if (!r)
