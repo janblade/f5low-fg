@@ -173,12 +173,12 @@
   "k23_conv_enc128.ptx": {
    "kind": "own_gen",
    "generator": "gen_conv_ptx.py",
-   "args": ["--layer", "enc128"]
+   "args": ["--layer", "enc128", "--pad", "8"]
   },
   "k23_conv_enc128_sm75.ptx": {
    "kind": "own_gen",
    "generator": "gen_conv_ptx.py",
-   "args": ["--layer", "enc128", "--sm", "75"]
+   "args": ["--layer", "enc128", "--pad", "8", "--sm", "75"]
   },
   "k24_conv_c128.ptx": {
    "kind": "own_gen",

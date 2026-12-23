@@ -59,12 +59,16 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--layer", required=True, choices=sorted(LAYERS))
 ap.add_argument("--sm", type=int, default=80, choices=(75, 80))
+ap.add_argument("--pad", type=int, default=0, help="encoders: bytes added to the staged pixel stride (fewer shared-memory bank conflicts on the A loads), multiple of 8")
 a = ap.parse_args()
 
 CIN, COUT, ENC, UNS, LO, TW, TH, NT = LAYERS[a.layer]
 ZSM, NGM, NTM = (SM75_ZS, SM75_NG, SM75_NT) if a.sm == 75 else (SM80_ZS, SM80_NG, SM80_NT)
 NT = NTM.get(a.layer, NT)
 CS = CIN // 16
+PAD = a.pad
+PS = CIN + PAD                      # staged pixel stride
+assert PAD % 8 == 0 and (PAD == 0 or a.layer.startswith("enc"))
 S = 2 if ENC else 1
 SW, SH = S * TW + 2, S * TH + 2     # staged input tile
 NS = SW * SH
@@ -124,7 +128,7 @@ for s in ("s0", "s1", "s2", "s3", "s32"):
     w(f"    .param .align 16 .b8 p_{s}[48]" + ("," if s != "s32" else ""))
 w(f") " + (f".maxnreg {SM80_REGS[a.layer]} " if a.sm == 80 and a.layer in SM80_REGS else "") + f".reqntid {NT}, 1, 1")
 w("{")
-w(f"    .shared .align 16 .b8 st[{NS * CIN}];")
+w(f"    .shared .align 16 .b8 st[{NS * PS}];")
 if WSH:
     w(f"    .shared .align 16 .b8 wt[{WBYTES}];")
 w("    .reg .pred %p, %pa, %pb, %pl;")
@@ -197,9 +201,13 @@ for it in range((NS * CS + NT - 1) // NT):
     if UNS:
         for k in range(4):
             w(f"    add.s32 %V{k}, %V{k}, -2139062144;")
-    w(f"    mad.lo.u32 %t, %j, {CIN}, %sf;")
+    w(f"    mad.lo.u32 %t, %j, {PS}, %sf;")
     w("    mad.lo.u32 %t, %sl, 16, %t;")
-    w("    st.shared.v4.b32 [%t], {%V0, %V1, %V2, %V3};")
+    if PS % 16 == 0:
+        w("    st.shared.v4.b32 [%t], {%V0, %V1, %V2, %V3};")
+    else:
+        w("    st.shared.v2.b32 [%t], {%V0, %V1};")
+        w("    st.shared.v2.b32 [%t+8], {%V2, %V3};")
     w(f"L{it}_END:")
 w("    bar.sync 0;")
 w()
@@ -228,7 +236,7 @@ for px, (xr, yr, qr) in enumerate((("x0", "y0", "q0"), ("x1", "y1", "q1"))):
     w(f"    div.u32 %{yr}, %t, {TW};")
     w(f"    mul.lo.u32 %t, %{yr}, {S * SW};")
     w(f"    mad.lo.u32 %t, %{xr}, {S}, %t;")
-    w(f"    mad.lo.u32 %{qr}, %t, {CIN}, %sf;")
+    w(f"    mad.lo.u32 %{qr}, %t, {PS}, %sf;")
     w(f"    mad.lo.u32 %{qr}, %tg, 4, %{qr};")
 w("    // this lane's weight words: + 16tg + grp, + the group's")
 w("    mad.lo.u32 %t, %tg, 16, %grp;")
@@ -250,7 +258,7 @@ for si, (sx, sy) in enumerate(SUBS):
                 w(f"    mov.b32 %a{2*h+1}, 0;")
                 continue
             ey, ex = tap // 3, tap % 3
-            off = ((sy + ey) * SW + sx + ex) * CIN + 16 * sl
+            off = ((sy + ey) * SW + sx + ex) * PS + 16 * sl
             w(f"    ld.shared.b32 %a{2*h}, [%q0+{off}];")
             w(f"    ld.shared.b32 %a{2*h+1}, [%q1+{off}];")
         for nb in range(NG):
