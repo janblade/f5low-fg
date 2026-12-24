@@ -42,7 +42,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     int acc[KOUT];
     [unroll] for (uint k = 0; k < KOUT; k++)
         acc[k] = t3[k / 4][k % 4];
-    for (uint i = 0; i < NWORDS; i++)
+    [unroll] for (uint i = 0; i < NWORDS; i++)
     {
         vector<uint, TEXW> a = t0.Load(int4(id.x, id.y + 1, i / TEXW, 0));
         uint wa = a[i % TEXW];

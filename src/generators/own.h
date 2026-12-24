@@ -620,7 +620,7 @@ public:
         gpuTail += tail;
         if (++nTail % 240 == 0)
         {
-            XLog("prof: GPU per run, head %.2f ms (x%u), tail %.2f ms (x%u) [d3d12]", nHead ? gpuHead / nHead : 0.0, nHead, gpuTail / nTail, nTail);
+            XLog("prof: GPU per run, head %.4f ms (x%u), tail %.4f ms (x%u) [d3d12]", nHead ? gpuHead / nHead : 0.0, nHead, gpuTail / nTail, nTail);
             if (cfg.profDispatches && dispApp)
             {
                 // Sums of each dispatch's own time (XeFGPsoCap's measure): per app frame, the head's, a tail's.

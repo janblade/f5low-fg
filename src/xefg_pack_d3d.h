@@ -211,7 +211,16 @@ public:
                 read.clear();
             }
         };
+#ifdef F5LOW_TUNING_TESTS
+        std::vector<size_t> seq;
         for (size_t i = from; i < to && i < pack.disp.size(); ++i)
+            seq.push_back(i);
+        if (depSched && !stamps)
+            seq = DepOrder(from, (std::min)(to, pack.disp.size()));
+        for (size_t i : seq)
+#else
+        for (size_t i = from; i < to && i < pack.disp.size(); ++i)
+#endif
         {
             const Dispatch& d = pack.disp[i];
             if (coldEach && i > from)
@@ -275,6 +284,23 @@ public:
                         if (s.res == b.res && !s.own)
                             s.fresh = false;
         }
+#ifdef F5LOW_TUNING_TESTS
+        if (emptyN && !stamps && to >= pack.disp.size() && emptyShader)
+        {
+            if (!wrote.empty())
+            {
+                UavBarrier(cl);
+                wrote.clear();
+            }
+            uint64_t dummy[2] = {};
+            for (unsigned e = 0; e < emptyN; ++e)
+            {
+                nv.LaunchCubin(cl, emptyShader, emptyBlocks, 1, 1, dummy, sizeof(dummy));
+                if (emptyBarrier)
+                    UavBarrier(cl);
+            }
+        }
+#endif
         if (!wrote.empty())
             UavBarrier(cl);         // the caller reads the results
         return true;
@@ -431,9 +457,16 @@ public:
                 nv.DestroyCubin(dev, fillShader);
             if (swapShader)
                 nv.DestroyCubin(dev, swapShader);
+#ifdef F5LOW_TUNING_TESTS
+            if (emptyShader)
+                nv.DestroyCubin(dev, emptyShader);
+#endif
         }
         kernelShaders.clear();
         fillShader = swapShader = nullptr;
+#ifdef F5LOW_TUNING_TESTS
+        emptyShader = nullptr;
+#endif
         for (NativeKernel& nk : natives)
             for (IUnknown* u : std::initializer_list<IUnknown*> { nk.pso, nk.rs })
                 if (u)
@@ -784,6 +817,154 @@ LOOP:
     // The pack's own 'native' lines (Pack::natives) go into `native` at Build; false runs those kernels as PTX.
     bool packNatives = true;
 
+#ifdef F5LOW_TUNING_TESTS
+    // ---- dependency scheduling (build.ps1 -TuningTests only; XEFG_CUDA_GRAPHDEP=1, XEFG_CUDA_DEPDUMP=1) ----
+    // Per dispatch: the resources it reads (SRV binds, both frames of a two-frame bind, UAV binds too: a UAV may be read) and
+    // writes (UAV binds, clears). A native (Intel DXBC) dispatch is `full`: it depends on everything before it and everything
+    // after depends on it (its own transitions and padded layouts are not modelled).
+    struct DepInfo
+    {
+        std::set<int> r, w;
+        bool full = false;
+    };
+    bool depSched = false;
+    void* emptyShader = nullptr;
+    unsigned emptyN = 0, emptyBlocks = 0;
+    bool emptyBarrier = false;
+    std::map<std::pair<size_t, size_t>, std::vector<size_t>> depOrder;
+    DepInfo DepOf(size_t i) const
+    {
+        const Dispatch& d = pack.disp[i];
+        DepInfo x;
+        x.full = natives[d.kernel].pso != nullptr;
+        for (const Clear& c : d.clears)
+            x.w.insert(c.res);
+        for (const Bind& b : d.binds)
+        {
+            for (int rr : { b.res, b.byT[0], b.byT[1] })
+                if (rr >= 0)
+                {
+                    x.r.insert(rr);
+                    if (b.slot >= 32)
+                        x.w.insert(rr);
+                }
+        }
+        return x;
+    }
+    static bool Hazard(const DepInfo& a, const DepInfo& b)      // a runs before b in the manifest
+    {
+        if (a.full || b.full)
+            return true;
+        for (int r : a.w)
+            if (b.r.count(r) || b.w.count(r))
+                return true;
+        for (int r : a.r)
+            if (b.w.count(r))
+                return true;
+        return false;
+    }
+    // The hazard model assumes a kernel reaches memory only through its bound descriptors (no pointer in its constants), and
+    // depOrder is filled inside Record without a lock: one recording thread per pack.
+    // levels of dispatches [from, to): 1 + the highest level of an earlier dispatch it has a hazard with
+    std::vector<int> DepLevels(size_t from, size_t to, std::vector<std::vector<size_t>>* preds = nullptr) const
+    {
+        std::vector<DepInfo> in;
+        for (size_t i = from; i < to; ++i)
+            in.push_back(DepOf(i));
+        std::vector<int> lv(in.size(), 0);
+        if (preds)
+            preds->assign(in.size(), {});
+        for (size_t b = 0; b < in.size(); ++b)
+            for (size_t a = 0; a < b; ++a)
+                if (Hazard(in[a], in[b]))
+                {
+                    lv[b] = (std::max)(lv[b], lv[a] + 1);
+                    if (preds)
+                        (*preds)[b].push_back(from + a);
+                }
+        return lv;
+    }
+    std::vector<size_t> DepOrder(size_t from, size_t to)
+    {
+        auto it = depOrder.find({ from, to });
+        if (it != depOrder.end())
+            return it->second;
+        const std::vector<int> lv = DepLevels(from, to);
+        std::vector<size_t> o;
+        for (size_t i = from; i < to; ++i)
+            o.push_back(i);
+        std::stable_sort(o.begin(), o.end(), [&](size_t a, size_t b) { return lv[a - from] < lv[b - from]; });
+        return depOrder[{ from, to }] = o;
+    }
+    // UAV barriers Record would insert for this order (its need() rule)
+    int BarriersFor(const std::vector<size_t>& seq) const
+    {
+        std::set<int> wrote, read;
+        int n = 0;
+        auto need = [&](int r, bool writes) {
+            if (wrote.count(r) || (writes && read.count(r)))
+            {
+                ++n;
+                wrote.clear();
+                read.clear();
+            }
+        };
+        for (size_t i : seq)
+        {
+            const Dispatch& d = pack.disp[i];
+            for (const Clear& c : d.clears)
+            {
+                need(c.res, true);
+                wrote.insert(c.res);
+            }
+            for (const Bind& b : d.binds)
+                need(b.res, b.slot >= 32);
+            for (const Bind& b : d.binds)
+                (b.slot >= 32 ? wrote : read).insert(b.res);
+        }
+        return n + (wrote.empty() ? 0 : 1);
+    }
+    void DepDump()
+    {
+        const size_t split = pack.FindSplit(), n = pack.disp.size();
+        for (int part = 0; part < 2; ++part)
+        {
+            const size_t a = part ? split : 0, b = part ? n : (split ? split : n);
+            if (a >= b || (part && !split))      // no split: the whole list was dumped as the head
+                continue;
+            std::vector<std::vector<size_t>> preds;
+            const std::vector<int> lv = DepLevels(a, b, &preds);
+            size_t edges = 0;
+            int maxLv = 0;
+            for (size_t k = 0; k < preds.size(); ++k)
+                edges += preds[k].size(), maxLv = (std::max)(maxLv, lv[k]);
+            KLog("dep %s: dispatches %zu..%zu, %zu hazard pairs (a chain has %zu), %d levels", part ? "tail" : "head", a, b - 1, edges, (b - a) * (b - a - 1) / 2, maxLv + 1);
+            for (size_t i = a; i < b; ++i)
+            {
+                const DepInfo x = DepOf(i);
+                std::string rs, ws, ps;
+                for (int r : x.r)
+                    rs += pack.res[r].id + " ";
+                for (int r : x.w)
+                    ws += pack.res[r].id + " ";
+                for (size_t p : preds[i - a])
+                    ps += std::to_string(p) + " ";
+                KLog("dep %zu L%d %s%s R[%s] W[%s] after[%s]", i, lv[i - a], pack.kernels[pack.disp[i].kernel].file.c_str(), x.full ? " (native, full)" : "", rs.c_str(), ws.c_str(), ps.c_str());
+            }
+            std::vector<size_t> id;
+            for (size_t i = a; i < b; ++i)
+                id.push_back(i);
+            std::vector<int> cnt(maxLv + 1, 0);
+            for (int l : lv)
+                ++cnt[l];
+            std::string w;
+            for (int c : cnt)
+                w += std::to_string(c) + " ";
+            KLog("dep %s: barriers now %d, in level order %d, dispatches per level [%s]", part ? "tail" : "head", BarriersFor(id), BarriersFor(DepOrder(a, b)), w.c_str());
+        }
+    }
+#endif
+
 private:
     int lastCopies = 0;
     ID3D12Heap* bufHeap = nullptr;
@@ -916,6 +1097,11 @@ private:
         if (printRegs)
             if (const char* u = strstr(info, "used "))
                 printf("  %-28s %.*s\n", name.c_str(), static_cast<int>(strcspn(u, "\r\n")), u);
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_REGS=1: every kernel's registers / shared memory as the JIT reports them, into the log
+        if (TestEnv("XEFG_CUDA_REGS") == "1")
+            if (const char* u = strstr(info, "used "))
+                KLog("regs %-28s %.*s", name.c_str(), static_cast<int>(strcspn(u, "\r\n")), u);
+#endif
         // Registers are capped in some kernels (.maxnreg in the generated PTX, measured against one compiler): a driver whose compiler
         // then spills to local memory makes that kernel slower, with the same results. Say so in the log, once per kernel.
         if (!r)
@@ -1313,6 +1499,37 @@ private:
             indep.push_back(samples);
             if (samples && !Independent(s))
                 return Fail(k.file + ": cannot rewrite its texture sampling for independent mode");
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_ABLATE_A="<ptx file prefix>,...": CEILING TEST ONLY, wrong pictures. Every ld.shared of an mma A fragment (%a<n>) becomes a constant move
+            if (const std::string ab = TestEnv("XEFG_CUDA_ABLATE_A"); !ab.empty())
+                for (size_t at = 0; at < ab.size(); at = ab.find(',', at) == std::string::npos ? ab.size() : ab.find(',', at) + 1)
+                {
+                    const size_t e = ab.find(',', at), len = (e == std::string::npos ? ab.size() : e) - at;
+                    if (!len || k.file.compare(0, len, ab, at, len))
+                        continue;
+                    std::string out;
+                    size_t pos = 0, n = 0;
+                    while (pos < s.size())
+                    {
+                        size_t eol = s.find('\n', pos);
+                        if (eol == std::string::npos)
+                            eol = s.size();
+                        const std::string line = s.substr(pos, eol - pos);
+                        const size_t m = line.find("ld.shared.b32 %a");
+                        if (m != std::string::npos && line.find("[%q") != std::string::npos)
+                        {
+                            const size_t c = line.find(',', m);
+                            out += "    mov.b32 " + line.substr(m + 14, c - m - 14) + ", " + std::to_string(0x3a3b3c3du + 0x01010101u * static_cast<unsigned>(n % 4)) + ";\n";
+                            ++n;
+                        }
+                        else
+                            out += line + "\n";
+                        pos = eol + 1;
+                    }
+                    s = out;
+                    KLog("XEFG_CUDA_ABLATE_A: %s: %zu A loads replaced by constants", k.file.c_str(), n);
+                    break;
+                }
+#endif
             std::vector<uint8_t> ptx(s.begin(), s.end());
             ptx.push_back(0);
 #ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_MAXNREG="<ptx file prefix>=<registers>,...": a .maxnreg in that kernel's PTX (register sweep)
@@ -1397,6 +1614,26 @@ TAIL:
             return false;
         if (int r = nv.CreateCubin(dev, bin.data(), static_cast<unsigned>(bin.size()), 256, 1, 1, 0, "fill", &fillShader))
             return Fail("fill: NvAPI_D3D12_CreateCubinComputeShaderEx " + std::to_string(r));
+#ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_EMPTY="<count>,<blocks>,<barrier 0|1>": that many empty 8x8 dispatches at the end of the tail (launch / barrier cost)
+        {
+            static const char kEmpty[] = ".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry empty()\n{\n    ret;\n}\n";
+            unsigned a = 0, b = 0, c = 0;
+            if (sscanf_s(TestEnv("XEFG_CUDA_EMPTY").c_str(), "%u,%u,%u", &a, &b, &c) == 3 && a && b)
+            {
+                if (!emptyShader)       // only a run that asks for the dispatches creates the shader
+                {
+                    if (!Cubin(std::vector<uint8_t>(kEmpty, kEmpty + sizeof(kEmpty)), "empty", bin))
+                        return false;
+                    if (int r = nv.CreateCubin(dev, bin.data(), static_cast<unsigned>(bin.size()), 8, 8, 1, 0, "empty", &emptyShader))
+                        return Fail("empty: NvAPI_D3D12_CreateCubinComputeShaderEx " + std::to_string(r));
+                }
+                emptyN = a;
+                emptyBlocks = b;
+                emptyBarrier = c != 0;
+                KLog("XEFG_CUDA_EMPTY: %u empty dispatches of %u blocks %s a barrier each, at the end of the tail", a, b, c ? "with" : "without");
+            }
+        }
+#endif
         // swaprb (xefg_pack.h kSwapRbPtx): R <-> B of every 32-bit texel.
         if (!Cubin(std::vector<uint8_t>(kSwapRbPtx, kSwapRbPtx + sizeof(kSwapRbPtx)), "swaprb", bin))
             return false;
@@ -1424,6 +1661,14 @@ TAIL:
             else
                 StartCorun(static_cast<unsigned>(mb));
         }
+#endif
+#ifdef F5LOW_TUNING_TESTS
+        depSched = TestEnv("XEFG_CUDA_GRAPHDEP") == "1";
+        depOrder.clear();
+        if (depSched)
+            KLog("XEFG_CUDA_GRAPHDEP=1: dispatches run in dependency-level order (a barrier only where a hazard remains)");
+        if (TestEnv("XEFG_CUDA_DEPDUMP") == "1")
+            DepDump();
 #endif
         if (TestEnv("XEFG_CUDA_DUMPGRIDS") == "1")
             for (size_t i = 0; i < pack.disp.size(); ++i)
