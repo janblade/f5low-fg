@@ -211,14 +211,16 @@ public:
                 read.clear();
             }
         };
+#ifdef F5LOW_TUNING_TESTS
         std::vector<size_t> seq;
         for (size_t i = from; i < to && i < pack.disp.size(); ++i)
             seq.push_back(i);
-#ifdef F5LOW_TUNING_TESTS
         if (depSched && !stamps)
             seq = DepOrder(from, (std::min)(to, pack.disp.size()));
-#endif
         for (size_t i : seq)
+#else
+        for (size_t i = from; i < to && i < pack.disp.size(); ++i)
+#endif
         {
             const Dispatch& d = pack.disp[i];
             if (coldEach && i > from)
@@ -455,9 +457,16 @@ public:
                 nv.DestroyCubin(dev, fillShader);
             if (swapShader)
                 nv.DestroyCubin(dev, swapShader);
+#ifdef F5LOW_TUNING_TESTS
+            if (emptyShader)
+                nv.DestroyCubin(dev, emptyShader);
+#endif
         }
         kernelShaders.clear();
         fillShader = swapShader = nullptr;
+#ifdef F5LOW_TUNING_TESTS
+        emptyShader = nullptr;
+#endif
         for (NativeKernel& nk : natives)
             for (IUnknown* u : std::initializer_list<IUnknown*> { nk.pso, nk.rs })
                 if (u)
@@ -854,6 +863,8 @@ LOOP:
                 return true;
         return false;
     }
+    // The hazard model assumes a kernel reaches memory only through its bound descriptors (no pointer in its constants), and
+    // depOrder is filled inside Record without a lock: one recording thread per pack.
     // levels of dispatches [from, to): 1 + the highest level of an earlier dispatch it has a hazard with
     std::vector<int> DepLevels(size_t from, size_t to, std::vector<std::vector<size_t>>* preds = nullptr) const
     {
@@ -919,7 +930,7 @@ LOOP:
         for (int part = 0; part < 2; ++part)
         {
             const size_t a = part ? split : 0, b = part ? n : (split ? split : n);
-            if (a >= b)
+            if (a >= b || (part && !split))      // no split: the whole list was dumped as the head
                 continue;
             std::vector<std::vector<size_t>> preds;
             const std::vector<int> lv = DepLevels(a, b, &preds);
@@ -1606,16 +1617,16 @@ TAIL:
 #ifdef F5LOW_TUNING_TESTS    // XEFG_CUDA_EMPTY="<count>,<blocks>,<barrier 0|1>": that many empty 8x8 dispatches at the end of the tail (launch / barrier cost)
         {
             static const char kEmpty[] = ".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry empty()\n{\n    ret;\n}\n";
-            if (!emptyShader)
-            {
-                if (!Cubin(std::vector<uint8_t>(kEmpty, kEmpty + sizeof(kEmpty)), "empty", bin))
-                    return false;
-                if (int r = nv.CreateCubin(dev, bin.data(), static_cast<unsigned>(bin.size()), 8, 8, 1, 0, "empty", &emptyShader))
-                    return Fail("empty: NvAPI_D3D12_CreateCubinComputeShaderEx " + std::to_string(r));
-            }
             unsigned a = 0, b = 0, c = 0;
-            if (sscanf(TestEnv("XEFG_CUDA_EMPTY").c_str(), "%u,%u,%u", &a, &b, &c) == 3 && a && b)
+            if (sscanf_s(TestEnv("XEFG_CUDA_EMPTY").c_str(), "%u,%u,%u", &a, &b, &c) == 3 && a && b)
             {
+                if (!emptyShader)       // only a run that asks for the dispatches creates the shader
+                {
+                    if (!Cubin(std::vector<uint8_t>(kEmpty, kEmpty + sizeof(kEmpty)), "empty", bin))
+                        return false;
+                    if (int r = nv.CreateCubin(dev, bin.data(), static_cast<unsigned>(bin.size()), 8, 8, 1, 0, "empty", &emptyShader))
+                        return Fail("empty: NvAPI_D3D12_CreateCubinComputeShaderEx " + std::to_string(r));
+                }
                 emptyN = a;
                 emptyBlocks = b;
                 emptyBarrier = c != 0;

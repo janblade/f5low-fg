@@ -171,7 +171,7 @@ def classify(a):
             if m_gen:
                 args = m_gen.group(2).split()
                 part = {"kind": "own_gen", "generator": m_gen.group(1), "args": args}
-                vals = [x for i, x in enumerate(args) if not x.startswith("--") and not (i and args[i - 1] == "--sm")]
+                vals = [x for i, x in enumerate(args) if not x.startswith("--") and not (i and args[i - 1] in ("--sm", "--pad"))]
                 base = f"k{kn:02d}_{short(m_gen.group(1))}_" + "_".join(vals)
                 if "--sm" in args:
                     base += "_sm" + args[args.index("--sm") + 1]

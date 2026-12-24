@@ -46,7 +46,7 @@ MAGICS = {
 # NVIDIA module content (the "nvidia" check): file names, and section / API names inside binary files
 RE_NV_NAME = re.compile(r"(^|/)(nvngx_[^/]*|nvngx\.[^/]*|sl\.[^/]*\.dll|sl\.xefg_[^/]*|xefg_slinterposer\.dll|nvapi64?\.dll|nvcuda\.dll)$", re.I)
 NV_BIN_MARKERS = (b".nv_fatb", b"nvFatbin", b"__nv_fatbin", b".nv.info")
-# Test knobs that only a `build.ps1 -TuningTests` build compiles in (F5LOW_TUNING_TESTS); a release DLL carries neither name.
+# Test knobs that only a `build.ps1 -TuningTests` build compiles in (F5LOW_TUNING_TESTS); a release DLL carries none of these names.
 TUNING_KNOBS = (b"XEFG_CUDA_CORUN", b"XEFG_CUDA_MAXNREG", b"XEFG_CUDA_GRAPHDEP", b"XEFG_CUDA_DEPDUMP", b"XEFG_CUDA_ABLATE_A", b"XEFG_CUDA_EMPTY", b"XEFG_CUDA_REGS")
 # DXBC: the signature, a 16-byte digest, then version 1.0 (the bare word is fine in docs)
 RE_DXBC = re.compile(b"DXBC.{16}" + re.escape(bytes.fromhex("01000000")), re.S)
@@ -331,6 +331,7 @@ def self_test():
                  ("a CUDA fatbin wrapper fails", b"MZ" + b"\x00" + bytes.fromhex("b1436246") + b"\x00", own_list, True),
                  ("an .nv_fatb section fails", b"MZ" + b"\x00.nv_fatb\x00", own_list, True),
                  ("the nvFatbin API name fails", b"MZ" + b"\x00nvFatbinAddPTX\x00", own_list, True),
+                 *[(f"the tuning knob {k.decode()} fails", b"MZ" + b"\x00" + k + b"\x00", own_list, True) for k in TUNING_KNOBS],
                  ("a DLL with only wide file names (nvngx_dlssg.dll) passes", b"MZ" + "nvngx_dlssg.dll".encode("utf-16-le"), own_list, False)]
         for name, data, lst, want_fail in cases:
             with open(dll, "wb") as f:
