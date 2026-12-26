@@ -343,6 +343,8 @@ class Ctx;
 uint32_t BeforePresent(Ctx& c);      // below: the frame's id for the markers; DLSS-G off for a frame without inputs
 // The sink's pace config (SinkPace= / F5LOW_SINK_PACE; set by xefg_cuda.cpp, which owns the setting). Null: the sink's default.
 inline xsink::PaceCfg (*g_paceCfg)() = nullptr;
+// Capture mode: the chain's feed (null otherwise), the frames DLSS-G will present for this Present and the presented frame's XeFG id
+std::shared_ptr<xcap::Feed> CaptureFeed(Ctx& c, uint32_t& frames, uint64_t& frame);
 // Stamps the game's Present for the sink's schedule (a no-op when the schedule is off or the chain is not on our sink)
 void StampAppPresent(Ctx& c, UINT flags);
 
@@ -358,10 +360,18 @@ class MarkerChain final : public scproxy::LogSwapChain
         std::shared_ptr<Ctx> c = ctx.lock();
         if (!c)
             return present();
-        sl::FrameToken* t = sl->Token(BeforePresent(*c));
+        const uint32_t id = BeforePresent(*c);
+        sl::FrameToken* t = sl->Token(id);
         sl->marker(sl::PCLMarker::ePresentStart, *t);
         StampAppPresent(*c, flags);      // before the real Present, as Intel's StampChain does
+        uint32_t frames = 1;
+        uint64_t frame = F5LOW_CAPTURE_NO_FRAME;
+        const std::shared_ptr<xcap::Feed> feed = flags & DXGI_PRESENT_TEST ? nullptr : CaptureFeed(*c, frames, frame);
+        if (feed)
+            feed->Begin(frame, frames);
         const HRESULT h = present();
+        if (feed)
+            feed->End();
         sl->marker(sl::PCLMarker::ePresentEnd, *t);
         return h;
     }
@@ -456,6 +466,7 @@ public:
     bool schedule = false;                      // under mu: the sink releases on the schedule (SinkPace), so the game's Presents are stamped
     MarkerChain* chain = nullptr;               // our reference; the game gets its own through GetSwapChainPtr
     std::atomic<uint32_t> frameId { 0 };
+    xcap::SourceId source;                      // capture mode: the XeFG id of the frame about to be presented
     bool enabled = false;
     uint32_t numInterp = 1, maxGen = 1;
     uint32_t initFlags = 0;
@@ -470,6 +481,7 @@ public:
     // DLSS-G would otherwise interpolate it from the last inputs. DLSS-G keeps its resources while off (eRetainResourcesWhenOff).
     bool inputsThisFrame = false;
     bool appliedOn = false;
+    uint32_t appliedN = 1;                      // the generated frames DLSS-G was last told
     bool ngxChecked1 = false, ngxChecked2 = false, ngxRefused = false;
     unsigned onPresents = 0;
     unsigned untaggedLogs = 0;
@@ -510,6 +522,7 @@ public:
             on = false;
         const uint32_t n = std::max(1u, std::min(numInterp, maxGen));
         appliedOn = on;
+        appliedN = n;
         sl::DLSSGOptions o {};
         o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
         o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
@@ -569,6 +582,16 @@ public:
         const bool onSink = sf->HasSink();
         if (!onSink && g_log)
             g_log("dlssg: Streamline's chain is not on our sink - DLSS-G paces its own frames");
+        // Capture mode: a chain that is not on our sink would show the frames the host asked to be handed
+        const bool capture = sf->CaptureFeed() != nullptr;
+        if (!capture && xcap::Current())
+        {
+            sc4->Release();
+            sf->Release();
+            if (g_log)
+                g_log("dlssg: a capture callback is set and Streamline's chain is not on our sink - refused");
+            return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        }
         // The same pacing config the intel generator's sink gets: the game's Presents are stamped unless the burst spacing is forced.
         // Not on our sink: nothing to pace, nothing to stamp.
         const xsink::PaceCfg pc = g_paceCfg ? g_paceCfg() : xsink::PaceCfg {};
@@ -593,9 +616,12 @@ public:
         {
             g_log("dlssg: swap chain %ux%u fmt=%d buffers=%u flags=0x%x, DLSS-G makes up to %u, frames go through our sink", d->Width, d->Height,
                   static_cast<int>(d->Format), d->BufferCount, dd.Flags, maxGen);
-            g_log("dlssg: DLSS-G makes the frames, our sink paces them (SinkPace %s%s)",
-                  !g_paceCfg ? "not set: burst spacing" : pc.mode == xsink::PaceMode::Schedule ? "schedule" : pc.mode == xsink::PaceMode::Burst ? "burst" : pc.mode == xsink::PaceMode::Off ? "off: frames go out on arrival, DLSS-G's own flip metering paces" : "auto",
-                  !onSink ? ", but Streamline's chain is not on our sink: DLSS-G paces its own" : "");
+            if (capture)
+                g_log("dlssg: capture chain made (frames go to the host's callback: no pacing, nothing shown)");
+            else
+                g_log("dlssg: DLSS-G makes the frames, our sink paces them (SinkPace %s%s)",
+                      !g_paceCfg ? "not set: burst spacing" : pc.mode == xsink::PaceMode::Schedule ? "schedule" : pc.mode == xsink::PaceMode::Burst ? "burst" : pc.mode == xsink::PaceMode::Off ? "off: frames go out on arrival, DLSS-G's own flip metering paces" : "auto",
+                      !onSink ? ", but Streamline's chain is not on our sink: DLSS-G paces its own" : "");
         }
         return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     }
@@ -641,6 +667,7 @@ public:
     {
         std::lock_guard<std::mutex> lk(mu);
         frameId = id;
+        source.Tagged(id);
         inputsThisFrame = true;
         // F5LOW_SINK_STATS=1 (tests): the sink's statistics cover frame generation after its start-up
         if (enabled && xsink::g_stats && ++statFrames == 12)
@@ -810,6 +837,15 @@ inline void StampAppPresent(Ctx& c, UINT flags)
     std::lock_guard<std::mutex> lk(c.mu);
     if (c.schedule && c.sinkFac)
         c.sinkFac->AppPresent(xsink::Now());
+}
+
+// What DLSS-G was last told (BeforePresent): options off presents the frame alone
+inline std::shared_ptr<xcap::Feed> CaptureFeed(Ctx& c, uint32_t& frames, uint64_t& frame)
+{
+    std::lock_guard<std::mutex> lk(c.mu);
+    frame = c.source.Get();
+    frames = c.appliedOn ? c.appliedN + 1 : 1;
+    return c.sinkFac ? c.sinkFac->CaptureFeed() : nullptr;
 }
 
 // A DLSS-G context for `dev`, or null with the reason in `why`.

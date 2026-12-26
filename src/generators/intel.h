@@ -256,6 +256,8 @@ public:
     std::atomic<bool> schedule { false };       // the sink releases on the schedule (F5LOW_SINK_PACE), so the game's Presents are stamped
     StampChain* stampChain = nullptr;           // what the game presents on in schedule mode (our reference), made at GetSwapChainPtr; under mu
     xsink::SinkFactory* stampTarget = nullptr;  // the factory the stamps go to (a plain pointer to sinkFac's object, under mu: the chain stamps with mu held)
+    bool capture = false;                       // the chain is a capture chain (include/f5low_capture.h): the game's Presents are wrapped too
+    xcap::SourceId source;                      // the XeFG id of the frame about to be presented (for capture)
 
     ~Ctx();
     // Frames per application frame the sink expects (called with mu held; the factory remembers it for a chain made later)
@@ -266,37 +268,62 @@ public:
     }
 };
 
-// What the game presents on in schedule mode: Intel's proxy chain behind a thin wrapper that stamps the time of every application
+inline FARPROC Proc(const char* name);
+
+// The library's own count of frames for the Present that just returned (0: it cannot say)
+inline uint32_t PresentedFrames(xefg_swapchain_handle_t h)
+{
+    static std::atomic<decltype(&xefgSwapChainGetLastPresentStatus)> get { nullptr };
+    if (!get.load())
+        get = reinterpret_cast<decltype(&xefgSwapChainGetLastPresentStatus)>(Proc("xefgSwapChainGetLastPresentStatus"));
+    xefg_swapchain_present_status_t st {};
+    return get.load() && get.load()(h, &st) == XEFG_SWAPCHAIN_RESULT_SUCCESS ? st.framesPresented : 0;
+}
+
+// What the game presents on in schedule or capture mode: Intel's proxy chain behind a thin wrapper that stamps the time of every application
 // Present for the sink (xsink::SinkFactory::AppPresent). The least invasive place that sees the game's own Present: the call itself is
 // forwarded untouched, nothing else of the chain is changed (scproxy::LogSwapChain forwards every other method). Holds its context weakly:
 // the game may keep the chain after Destroy (then it presents plainly).
 class StampChain final : public scproxy::LogSwapChain
 {
     std::weak_ptr<Ctx> ctx;
-    // With the context's lock held: the target is only released/replaced under it (Destroy, a re-init), so it is alive here
-    void Stamp(UINT flags)
+    // With the context's lock held: the target is only released/replaced under it (Destroy, a re-init), so it is alive here.
+    // Capture mode: the Present is bracketed by its batch (the lock is not held: End waits for the library's frames).
+    template <class F> HRESULT Stamped(UINT flags, F present)
     {
         if (flags & DXGI_PRESENT_TEST)      // a test present shows nothing: no stamp, no interval sample
-            return;
-        if (std::shared_ptr<Ctx> c = ctx.lock())
+            return present();
+        std::shared_ptr<Ctx> c = ctx.lock();
+        std::shared_ptr<xcap::Feed> feed;
+        if (c)
         {
             std::lock_guard<std::mutex> lk(c->mu);
             if (c->stampTarget)
+            {
                 c->stampTarget->AppPresent(xsink::Now());
+                feed = c->stampTarget->CaptureFeed();
+            }
         }
+        if (!feed)
+        {
+            c.reset();      // not held across the library's Present
+            return present();
+        }
+        feed->Begin(c->source.Get());
+        const HRESULT h = present();
+        feed->End(SUCCEEDED(h) ? PresentedFrames(c->h) : 0);
+        return h;
     }
 
 public:
     StampChain(IDXGISwapChain4* intelChain, std::weak_ptr<Ctx> c) : scproxy::LogSwapChain(intelChain), ctx(std::move(c)) {}
     HRESULT STDMETHODCALLTYPE Present(UINT si, UINT fl) override
     {
-        Stamp(fl);
-        return r->Present(si, fl);
+        return Stamped(fl, [&] { return r->Present(si, fl); });
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT si, UINT fl, const DXGI_PRESENT_PARAMETERS* p) override
     {
-        Stamp(fl);
-        return r->Present1(si, fl, p);
+        return Stamped(fl, [&] { return r->Present1(si, fl, p); });
     }
 };
 

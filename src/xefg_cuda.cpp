@@ -982,6 +982,15 @@ void LogInitParams(const char* what, const xefg_swapchain_d3d12_init_params_t* p
         p->visibleNodeMask, static_cast<void*>(p->pTempBufferHeap), p->bufferHeapOffset, static_cast<void*>(p->pTempTextureHeap),
         p->textureHeapOffset, static_cast<void*>(p->pPipelineLibrary), static_cast<int>(p->uiMode));
 }
+// Capture mode: a chain without a feed shows its frames in the window while the host that asked for them waits for none, so its
+// init fails. False with no callback set, as for every game.
+bool CaptureRefuses(const char* call, const char* why)
+{
+    if (!xcap::Current())
+        return false;
+    Log("%s: a capture callback is set and %s - refused (capture chains are made by Generator=intel and dlssg, through InitFromSwapChainDesc)", call, why);
+    return true;
+}
 }  // namespace
 
 void XLog(const char* fmt, ...)
@@ -1067,6 +1076,7 @@ xefg_swapchain_result_t xefgSwapChainTagFrameConstants(xefg_swapchain_handle_t h
     {
         // F5LOW_SINK_STATS=1 (tests): the sink's statistics cover frame generation after its start-up (as for dlssg)
         std::lock_guard<std::mutex> lk(ic->mu);
+        ic->source.Tagged(id);
         if (ic->enabled && xsink::g_stats && ++ic->statFrames == 12)
             xsink::ResetGaps();
     }
@@ -1141,6 +1151,7 @@ xefg_swapchain_result_t xefgSwapChainSetPresentId(xefg_swapchain_handle_t h, uin
     if (auto c = FindDlssg(h))
     {
         c->frameId = id;
+        c->source.Presented(id);
         return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     }
     if (auto o = FindOwn(h))
@@ -1148,6 +1159,8 @@ xefg_swapchain_result_t xefgSwapChainSetPresentId(xefg_swapchain_handle_t h, uin
         o->presentId.store(id, std::memory_order_relaxed);
         return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     }
+    if (auto ic = xintel::Find(h))
+        ic->source.Presented(id);
     FORWARDH(xefgSwapChainSetPresentId, h, id);
     Log("SetPresentId %u -> %d", id, r);
     return r;
@@ -1205,6 +1218,13 @@ xefg_swapchain_result_t xefgSwapChainDestroy(xefg_swapchain_handle_t h)
         if (c)
         {
             Log("Destroy h=%p (dlssg)", static_cast<void*>(h));
+            xsink::SinkFactory* sf = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(c->mu);
+                sf = c->sinkFac;
+            }
+            if (sf)
+                sf->CaptureAbort();     // capture mode: no more calls of the host, its textures are not waited for long
             c->Shutdown();
             c.reset();
             xdlssg::LogSinkStats();
@@ -1213,6 +1233,13 @@ xefg_swapchain_result_t xefgSwapChainDestroy(xefg_swapchain_handle_t h)
     }
     if (auto ic = xintel::Find(h))
     {
+        xsink::SinkFactory* sf = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(ic->mu);
+            sf = ic->sinkFac;
+        }
+        if (sf)
+            sf->CaptureAbort();         // capture mode: as for dlssg above
         {
             // before the library lets go of its chain: no more stamps, and our wrapper chain (a reference on Intel's) goes first
             std::lock_guard<std::mutex> lk(ic->mu);
@@ -1317,6 +1344,18 @@ extern "C" __declspec(dllexport) uint32_t __cdecl f5lowPrepareDlssg()
 // The sink's pace config for the dlssg generator, set at load (f5lowPrepareDlssg may never run: older OptiScaler, a harness)
 static const bool g_paceCfgHook = (xdlssg::g_paceCfg = SinkPaceCfg, true);
 static const bool g_ngxRefusedHook = (xdlssg::g_onRefused = [](const std::string& why) { SetStatus(3, "dlssg unavailable: " + why); }, true);
+
+// Capture mode (include/f5low_capture.h): the present sink hands the frames to the host instead of showing them
+F5LOW_CAPTURE_API int32_t f5lowCaptureSet(const F5LowCaptureInfo* info)
+{
+    xcap::g_log = XLog;
+    return xcap::SetInfo(info);
+}
+
+F5LOW_CAPTURE_API int32_t f5lowCaptureGetStats(F5LowCaptureStats* stats)
+{
+    return xcap::GetStats(stats);
+}
 
 // Not Intel's API: the host (OptiScaler 0.1.37 and newer) calls this once when it loads the library, before it makes a context, to say
 // it hands the async frame markers of the game's own Reflex calls on correctly while DriverPacing's signals run. A DriverPacing key that
@@ -2025,6 +2064,8 @@ xefg_swapchain_result_t xefgSwapChainD3D12InitFromSwapChain(xefg_swapchain_handl
         Log("D3D12InitFromSwapChain: Generator=dlssg needs InitFromSwapChainDesc (Streamline makes the swap chain)");
         return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
+    if (CaptureRefuses("D3D12InitFromSwapChain", "this call takes the host's own swap chain"))
+        return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     if (auto o = FindOwn(h))
     {
         IDXGISwapChain4* app = nullptr;
@@ -2099,6 +2140,12 @@ xefg_swapchain_result_t xefgSwapChainD3D12InitFromSwapChainDesc(xefg_swapchain_h
             sf->Release();
             return r;
         }
+        const bool capture = sf->CaptureFeed() != nullptr;
+        if (!capture && CaptureRefuses("D3D12InitFromSwapChainDesc", "Intel's chain did not come out on our sink"))
+        {
+            sf->Release();      // the library keeps its chain until the host destroys the context
+            return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        }
         std::lock_guard<std::mutex> lk(ic->mu);
         // a re-init: the chain the game holds wraps the OLD Intel chain; it is dropped here and made anew at GetSwapChainPtr
         if (ic->stampChain)
@@ -2109,13 +2156,19 @@ xefg_swapchain_result_t xefgSwapChainD3D12InitFromSwapChainDesc(xefg_swapchain_h
         xsink::SinkFactory* old = ic->sinkFac;
         ic->sinkFac = sf;
         ic->stampTarget = sf;           // the new target first, then the old factory goes
+        ic->capture = capture;
         if (old)
             old->Release();
         ic->ApplyBurst();
-        Log("intel: sink pacing %s", !ic->schedule ? "burst (forced: the sink's measured burst interval)"
-                                      : "auto (the game's Presents are stamped; own D3D12 schedule + PaceLead where it is not worse than the burst spacing) or forced schedule");
+        if (capture)
+            Log("intel: capture chain made (frames go to the host's callback: no pacing, nothing shown)");
+        else
+            Log("intel: sink pacing %s", !ic->schedule ? "burst (forced: the sink's measured burst interval)"
+                                          : "auto (the game's Presents are stamped; own D3D12 schedule + PaceLead where it is not worse than the burst spacing) or forced schedule");
         return r;
     }
+    if (CaptureRefuses("D3D12InitFromSwapChainDesc", "this generator cannot hand its frames over"))
+        return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     if (auto o = FindOwn(h))
     {
         if (!q || !d || !fac || !ip)
@@ -2200,9 +2253,9 @@ xefg_swapchain_result_t xefgSwapChainD3D12GetSwapChainPtr(xefg_swapchain_handle_
             return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
         return SUCCEEDED(p->QueryInterface(riid, pp)) ? XEFG_SWAPCHAIN_RESULT_SUCCESS : XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
-    if (auto ic = xintel::Find(h); ic && ic->schedule && pp)
+    if (auto ic = xintel::Find(h); ic && (ic->schedule || ic->capture) && pp)
     {
-        // Schedule mode: the game gets a thin wrapper over Intel's chain that stamps its Presents (xintel::StampChain)
+        // Schedule and capture mode: the game gets a thin wrapper over Intel's chain that stamps its Presents (xintel::StampChain)
         std::lock_guard<std::mutex> lk(ic->mu);
         if (!ic->stampChain)
         {
