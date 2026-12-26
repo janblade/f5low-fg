@@ -518,6 +518,41 @@ presenter built from the same functions, evenness and ordering checks, the meter
 - Vulkan: the swap chain API stays D3D12 (D3D11 games reach it through OptiScaler's bridge); a host that presents itself, such as a Vulkan output, uses the swapchain-less "Frames only API" above.
 - Upscaling: generators never upscale; OptiScaler does that before the frame reaches the host.
 
+## Capture mode
+
+`include/f5low_capture.h`: a host that wants the frames Intel XeFG (`Generator=intel`) or DLSS-G (`Generator=dlssg`) make as
+textures, not on screen (a video player that presents by itself). Both libraries insist on presenting, so this is the present sink
+(`src/sink/`) with another end: no real-chain Present, no pacing, no sleeps.
+
+1. `LoadLibrary("f5low.dll")`, `f5lowCaptureSet(&info)` with the callback, **before** the swap chain is made.
+   While it is set, only that succeeds: another generator, `InitFromSwapChain` or a chain that is not on the sink fails with
+   `XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED` (the frames API is not touched).
+2. Drive the XeFG API as ever (create, `InitFromSwapChainDesc` on a window of its own, tags, frame constants, `SetPresentId`,
+   `Present`). One `Present` = one batch: the generated frames in order, then the source frame.
+3. In the callback: make the own queue `Wait(readyFence, readyValue)`, copy or use the texture (state `COMMON`), signal a fence
+   of the host's and return it in `F5LowCaptureRelease` (zeroed = done already). Show by `sequence`; place a frame at
+   `index / count` of the way from the source frame before to `sourceFrame`. `kind` UNKNOWN: f5low could not tell (the first
+   frames after a history reset, when the library makes fewer than announced; `sourceFrame` is set for that Present and not
+   for the one after it, whose frames may be the late ones). `sourceFrame` is the `SetPresentId` id.
+4. Before letting go: `f5lowCaptureSet(nullptr)` or `xefgSwapChainDestroy` end the calls; `f5lowCaptureGetStats` has the losses.
+
+A `Present` that returns an error means the chain gave up, lost the device or is being destroyed: a texture the host still holds may
+be drawn over by a library that goes on anyway.
+
+A window takes one flip-model swap chain, so the player's own chain needs another window than the capture chain's. Intel: a hidden
+window works. DLSS-G: it generated only with the chain's window in front (the header). A batch is known by the host's `Present`
+call: that call returns once the library's frames of it reached the sink (`capture.h`, `Feed`), with a 50 ms bound when the
+library makes fewer than it said. After a batch of another size, and after generation went on / off or the count changed (the
+sink's `SetBurst`), the next one is "out of step" (all UNKNOWN, waits until the missing frames have come or 50 ms of nothing), so
+a late frame is not credited to another source frame. Not caught: a library that stands still for more than 50 ms in two
+Presents in a row, and one that presents more than it said, with no change, only after that Present returned.
+
+`maxHeld` (how many textures the host can keep, releasing the oldest on the next callback): DLSS-G `BufferCount - 2`, since a
+generated frame is handed over once its successor arrived; Intel `12 - batch - 1`, since a batch is handed over once it is in.
+
+Tests: `tests/build_capture_sink_test.ps1` (CI: order, reuse, slow host, shutdown, WARP); `capture_sink_test.exe --gpu ...` (a
+moving bar through the real library, top of the .cpp).
+
 ## Motion and depth formats
 
 Which DXGI formats the tagged motion vectors and depth may have, **measured** against Intel's library (libxess_fg 1.3.4.95 with

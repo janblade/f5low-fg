@@ -65,6 +65,10 @@
 // batch as it arrives (Tensor: per app frame) and is reset with the schedule. The defaults (SinkGpuStamps on, this lag rule) are not
 // game-tested yet: a game A/B is pending.
 //
+// Capture mode (include/f5low_capture.h; capture.h): a chain made while the host has a callback set hands every frame to it instead of
+// showing it (EnqueueCapture, RunCapture). Nothing is paced, nothing reaches the real chain, and a staging texture is not handed to the
+// library again before the host released it.
+//
 // Only what Intel's 1.3.4.95 uses is implemented with care (see the plan, Story 3 step 1); the rest is forwarded.
 #pragma once
 #include "scproxy.h"
@@ -73,6 +77,7 @@
 #include "../pace_sched.h"
 #include "release_rule.h"
 #include "../wait_bound.h"
+#include "capture.h"
 
 #include <d3d12.h>
 
@@ -332,6 +337,8 @@ class SinkSwapChain final : public scproxy::LogSwapChain
         uint32_t j = 0, b = 1;      // frame j (0 = first generated) of a batch of b
         double leadMs = 0, stepMs = 0;
         bool direct = false;        // on arrival: SinkPace=off or a display-paced present (release_rule.h); no timer wait, no lead rule
+        uint64_t seq = 0, ready = 0;        // capture mode: the frame's number, `fence` value of the library's work on it,
+        xcap::Tag tag {};                   // ... and which batch it is in
     };
 
     static constexpr UINT kSlots = 12;      // staging textures: a 6x burst + the one being shown + the one being filled + slack
@@ -579,7 +586,7 @@ class SinkSwapChain final : public scproxy::LogSwapChain
     {
         const bool was = sched;
         sched = burst > 1 && cfg.mode != PaceMode::Off && (cfg.mode == PaceMode::Schedule || (cfg.mode == PaceMode::Auto && burst <= kAutoMaxBurst));
-        if ((cfg.mode == PaceMode::Schedule || cfg.mode == PaceMode::Auto) && burst > 1 && (sched != was || !logged) && g_log)
+        if (!cap && (cfg.mode == PaceMode::Schedule || cfg.mode == PaceMode::Auto) && burst > 1 && (sched != was || !logged) && g_log)
         {
             logged = true;
             g_log("sink: %u frames per application frame: pacing by %s (%s)", burst, sched ? "the schedule" : "the burst interval",
@@ -1135,7 +1142,289 @@ class SinkSwapChain final : public scproxy::LogSwapChain
         }
     }
 
+    // ---- capture mode (see the top) ----
+    struct Held                         // the host's release fence of a staging texture (null: free)
+    {
+        ID3D12Fence* f = nullptr;
+        UINT64 v = 0;
+        bool Done() const { return !f || f->GetCompletedValue() >= v; }
+    };
+    const std::shared_ptr<xcap::Reg> cap = xcap::Current();     // null: not a capture chain
+    const std::shared_ptr<xcap::Feed> feed = cap ? std::make_shared<xcap::Feed>() : nullptr;
+    Held held[kSlots];                  // mu
+    uint64_t capSeq = 0;                // mu
+    uint32_t largestBatch = 1;          // mu: the most frames one Present of the host had, for MaxHeld
+    HRESULT capDead = S_OK;             // mu: given up (host timeout, device removed): every further Present fails with it
+    bool closing = false;               // mu: the context is being destroyed
+    bool inCall = false;                // mu: the callback is running
+    bool libEventPending = false;       // mu: a wait for a fence of the host's was given up with libEvent registered on it
+
+    UINT Ring() const { return stable ? appBuffers : kSlots; }  // the textures the library goes round
+
+    // How many textures a host can keep, releasing the oldest only when the next one is handed to it (mu held). The library can
+    // draw frame i once frame i - Ring() is released, and a frame is handed over only when what it is is known:
+    //   DLSS-G (the count is announced): a generated frame i once i + 1 has arrived, and i + 1 arrives once the Present of i
+    //     returned, i.e. once the texture of i + 1 - Ring() is released. With k kept, that is i - 1 - k at the latest: k = Ring() - 2.
+    //   Intel (the count is known when the game's Present has returned): the first of a batch of B once the last one has arrived
+    //     and the library's Present returned. The Present of the last one, i + B - 1, waits for the texture of i + B - Ring():
+    //     k = Ring() - B - 1.
+    // With a DLSS-G chain of 2 buffers it is 0: 1 is said, and a texture kept past its callback stalls that one.
+    uint32_t MaxHeld() const
+    {
+        const uint32_t less = stable ? 2 : largestBatch + 1;
+        return Ring() > less ? Ring() - less : 1;
+    }
+
+    // mu held by l: waits until done(), a host that is behind. h: the fence done() looks at (slept on); else cvSpace. False: not done
+    // (the chain is going away, the device is removed, or the bound ran out - then the chain is dead).
+    template <class Done> bool CapWait(std::unique_lock<std::mutex>& l, const Held* h, Done done)
+    {
+        // asked before done(): on a removed device every fence reads as reached
+        const auto removed = [&] {
+            if (fence->GetCompletedValue() != UINT64_MAX)
+                return false;
+            if (capDead == S_OK)
+            {
+                capDead = DXGI_ERROR_DEVICE_REMOVED;
+                ++xcap::g_n.deviceRemoved;
+            }
+            return true;
+        };
+        if (removed())
+            return false;
+        if (done())
+            return true;
+        const ULONGLONG t0 = GetTickCount64();
+        unsigned reported = 0;
+        bool freed = false;
+        ++feed->blocked;
+        while (!(freed = done()))
+        {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            if (stop || removed() || capDead != S_OK)
+                break;
+            if (ms >= (closing ? xcap::kClosingMs : xcap::g_giveUpMs))
+            {
+                if (!closing)
+                {
+                    capDead = DXGI_ERROR_DEVICE_HUNG;
+                    if (xcap::g_log)
+                        xcap::g_log("capture: the host did not take or release a frame for %llu ms - this swap chain gives up", ms);
+                }
+                break;
+            }
+            if (ms >= static_cast<ULONGLONG>(xcap::g_waitMs) * (reported + 1))
+            {
+                ++reported;
+                ++xcap::g_n.timeouts;
+                if (xcap::g_log && reported == 1)
+                    xcap::g_log("capture: waiting for the host for %llu ms", ms);
+            }
+            if (h)
+            {
+                h->f->SetEventOnCompletion(h->v, libEvent);
+                l.unlock();
+                WaitForSingleObject(libEvent, 20);
+                l.lock();
+            }
+            else
+                cvSpace.wait_for(l, std::chrono::milliseconds(20));
+        }
+        --feed->blocked;
+        if (!freed && h && h->f->GetCompletedValue() < h->v)
+            libEventPending = true;     // the host's fence may still set it
+        return freed && !removed();
+    }
+
+    // The library's Present: the frame goes into the queue and, when this returns S_OK, the texture it draws into next is free. A chain
+    // that gave up or is being destroyed returns an error: the texture may still be the host's.
+    HRESULT EnqueueCapture()
+    {
+        std::unique_lock<std::mutex> l(mu);
+        const uint64_t seq = ++capSeq;
+        ++xcap::g_n.presented;
+        const auto refused = [&] { return capDead != S_OK ? capDead : DXGI_ERROR_INVALID_CALL; };
+        if (capDead != S_OK || closing || !CapWait(l, nullptr, [&] { return q.size() < kMaxQueue; }))
+        {
+            // the library drew this frame all the same: the teardown's wait for `fence` must cover that work
+            queue->Signal(fence, ++fenceValue);
+            ++xcap::g_n.lost;
+            return refused();
+        }
+        Item item {};
+        item.slot = static_cast<UINT>(in % Ring());
+        item.seq = seq;
+        // behind the library's work for this frame on its queue, as a real Present would be
+        item.ready = fenceValue + 1;
+        if (FAILED(queue->Signal(fence, item.ready)))
+        {
+            // the host would wait for a value that never comes: the frame is not handed over, the chain is over
+            if (capDead == S_OK)
+            {
+                capDead = DXGI_ERROR_DEVICE_REMOVED;
+                ++xcap::g_n.deviceRemoved;
+            }
+            ++xcap::g_n.lost;
+            return capDead;
+        }
+        fenceValue = item.ready;
+        item.tag = feed->Arrive();
+        q.push_back(std::move(item));
+        ++in;
+        maxDepth = (std::max)(maxDepth, q.size());
+        cvItem.notify_one();
+        const UINT next = static_cast<UINT>(in % Ring());
+        bool free = CapWait(l, nullptr, [&] { return q.size() < Ring(); });   // the next texture was handed over
+        if (free)
+        {
+            const Held h = held[next];                                  // only this thread and the teardown replace it from here
+            if (h.f)
+                h.f->AddRef();
+            free = CapWait(l, &h, [&] { return h.Done(); });
+            if (h.f)
+                h.f->Release();
+        }
+        return free && !closing ? S_OK : refused();
+    }
+
+    void RunCapture()
+    {
+        const D3D12_RESOURCE_DESC none {};
+        for (;;)
+        {
+            Item it {};
+            {
+                std::unique_lock<std::mutex> l(mu);
+                cvItem.wait(l, [&] { return stop || !q.empty(); });
+                if (q.empty())
+                    return;
+                it = q.front();
+            }
+            F5LowCaptureFrame f {};
+            f.structSize = sizeof(f);
+            feed->Resolve(it.tag, f);
+            D3D12_RESOURCE_DESC d = none;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                f.texture = slot[it.slot];          // ResizeBuffers drains the queue before it replaces the textures
+                inCall = !closing && capDead == S_OK;
+                if (inCall)
+                    d = f.texture->GetDesc();
+                largestBatch = (std::max)({ largestBatch, burst, f.count });
+                f.maxHeld = MaxHeld();
+            }
+            F5LowCaptureRelease rel {};
+            bool given = false;
+            if (inCall)
+            {
+                f.state = D3D12_RESOURCE_STATE_COMMON;
+                f.width = static_cast<uint32_t>(d.Width);
+                f.height = d.Height;
+                f.format = d.Format;
+                f.readyFence = fence;
+                f.readyValue = it.ready;
+                f.sequence = it.seq;
+                given = xcap::Call(*cap, f, rel);
+            }
+            if (rel.fence)
+                rel.fence->AddRef();
+            ID3D12Fence* old = nullptr;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                old = held[it.slot].f;
+                held[it.slot] = { rel.fence, rel.value };
+                inCall = false;
+                ++presented;
+                q.pop_front();
+                if (given)
+                {
+                    ++xcap::g_n.delivered;
+                    if (f.kind == F5LOW_CAPTURE_FRAME_UNKNOWN)
+                        ++xcap::g_n.unknown;
+                }
+                else
+                    ++xcap::g_n.lost;
+            }
+            cvSpace.notify_all();
+            if (old)
+                old->Release();
+        }
+    }
+
+    // Waits for the host to release every texture (ms at most); the ones it did release are forgotten
+    bool WaitHeld(unsigned ms)
+    {
+        const ULONGLONG end = GetTickCount64() + ms;
+        for (;;)
+        {
+            ID3D12Fence* done[kSlots] {};
+            bool all = true;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                for (UINT i = 0; i < kSlots; ++i)
+                    if (held[i].Done())
+                        done[i] = held[i].f, held[i] = {};
+                    else
+                        all = false;
+            }
+            for (ID3D12Fence* f : done)
+                if (f)
+                    f->Release();
+            if (all)
+                return true;
+            if (GetTickCount64() >= end)
+            {
+                ++xcap::g_n.timeouts;
+                return false;
+            }
+            Sleep(1);
+        }
+    }
+
 public:
+    const std::shared_ptr<xcap::Feed>& CaptureFeed() const { return feed; }
+
+    // A reference unless the last one is gone already (a Release on its way to the destructor)
+    bool TryAddRef()
+    {
+        ULONG n = rc.load();
+        while (n && !rc.compare_exchange_weak(n, n + 1))
+        {
+        }
+        return n != 0;
+    }
+
+    // The context is being destroyed: no further call of the host, and no long wait for it
+    void CaptureAbort()
+    {
+        if (!cap)
+            return;
+        feed->Abort();
+        std::unique_lock<std::mutex> l(mu);
+        closing = true;
+        if (!xcap::t_inCallback)
+            cvSpace.wait_for(l, std::chrono::seconds(2), [&] { return !inCall; });
+    }
+
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* c) override
+    {
+        if (!cap || !c)
+            return scproxy::LogSwapChain::GetLastPresentCount(c);
+        std::lock_guard<std::mutex> l(mu);
+        *c = static_cast<UINT>(capSeq);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* s) override
+    {
+        if (!cap || !s)
+            return scproxy::LogSwapChain::GetFrameStatistics(s);
+        std::lock_guard<std::mutex> l(mu);
+        *s = {};        // nothing reaches the screen: every frame presented counts as shown, now
+        s->PresentCount = s->PresentRefreshCount = s->SyncRefreshCount = static_cast<UINT>(capSeq);
+        s->SyncQPCTime.QuadPart = Now();
+        return S_OK;
+    }
+
     // queueUnknown: what the library gave CreateSwapChainForHwnd (the chain's command queue). ok() false: not a D3D12 queue, use the real chain as it is.
     // stampQ: the application's queue, for the GPU stamps (null: CPU stamps). queueUnknown is the LIBRARY's queue for its chain (the copies run on it).
     SinkSwapChain(IDXGISwapChain4* realChain, UINT appCount, IUnknown* queueUnknown, bool stableBuffers, ID3D12CommandQueue* stampQ = nullptr)
@@ -1143,7 +1432,7 @@ public:
     {
         ok = Init(queueUnknown, stampQ);
         if (ok)
-            worker = std::thread([this] { Run(); });
+            worker = std::thread([this] { cap ? RunCapture() : Run(); });
         if (ok && stampFence && watchEvent)
             watcher = std::thread([this] { Watch(); });
     }
@@ -1159,6 +1448,8 @@ public:
         if (nb == burst)
             return;         // the pacing state (interval, spacing) is only reset by a real change
         burst = nb;
+        if (feed)
+            feed->Changed();        // capture mode: the next batch is not credited to a source frame
         UpdateSched();
         ResetSchedule();
         ResetBurstState();
@@ -1183,6 +1474,8 @@ public:
     // the game's thread is not held. The interval the schedule steps by (ri) stays on the CPU times: it is a mean, the jitter averages out.
     void AppPresent(LONGLONG t)
     {
+        if (cap)
+            return;             // nothing is scheduled
         std::lock_guard<std::mutex> sg(sigMu);
         uint64_t v = 0;
         {
@@ -1264,6 +1557,10 @@ public:
             }
             g_depthStat = maxDepth;
             g_fullStat = fullWaits;
+            if (cap && !WaitHeld(xcap::kClosingMs))
+                for (UINT i = 0; i < kSlots; ++i)
+                    if (held[i].f)
+                        slot[i] = nullptr;      // the host still reads it: leaked, not freed under it
             ReleaseSlots();
             for (UINT i = 0; i < kSlots; ++i)
                 if (alloc[i])
@@ -1286,8 +1583,8 @@ public:
                 probe->Release();
             if (fenceEvent)
                 CloseHandle(fenceEvent);
-            if (libEvent)
-                CloseHandle(libEvent);
+            if (libEvent && !libEventPending)
+                CloseHandle(libEvent);          // (else leaked, as watchEvent: a fence of the host's may still set it)
             if (alwaysSignaled)
                 CloseHandle(alwaysSignaled);
             if (queue)
@@ -1373,14 +1670,14 @@ public:
         scproxy::Log("SINK.Present", "sync %u flags 0x%x", si, fl);
         if (fl & DXGI_PRESENT_TEST)         // shows nothing: straight to the real chain, never queued (as the own generator does)
             return real()->Present(si, fl);
-        return Enqueue(si, fl);
+        return cap ? EnqueueCapture() : Enqueue(si, fl);
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT si, UINT fl, const DXGI_PRESENT_PARAMETERS* pp) override
     {
         scproxy::Log("SINK.Present1", "sync %u flags 0x%x", si, fl);
         if (fl & DXGI_PRESENT_TEST)
             return real()->Present1(si, fl, pp);
-        return Enqueue(si, fl);
+        return cap ? EnqueueCapture() : Enqueue(si, fl);
     }
     // Intel's library paces its presents on the real chain's frame-latency waitable object (it waits on it before the next frame): with
     // the real one, the library's pace follows OUR release times and the frames never come in a burst the pacer could space. This one
@@ -1398,7 +1695,11 @@ public:
     HRESULT STDMETHODCALLTYPE GetBuffer(UINT b, REFIID id, void** s) override
     {
         std::lock_guard<std::mutex> l(mu);
+        if (capDead != S_OK)
+            return capDead;         // a library that asks per frame must not draw over what the host holds
         const UINT a = stable && b < appBuffers ? b : static_cast<UINT>(in % kSlots);
+        if (cap && a == static_cast<UINT>(in % Ring()) && !held[a].Done())
+            return DXGI_ERROR_INVALID_CALL;     // the texture to draw into next is still the host's (a chain being destroyed)
         scproxy::Log("SINK.GetBuffer", "asked %u, frame %llu -> slot %u", b, in, a);
         return slot[a]->QueryInterface(id, s);
     }
@@ -1410,6 +1711,12 @@ public:
             // The pacer is still on a frame (a stuck copy or present): the slots stay as they are, nothing is freed under it.
             if (g_log)
                 g_log("sink: ResizeBuffers refused - the frame queue did not drain within %u ms (a stuck copy or present)", waitbound::kIdleWaitMs);
+            return E_FAIL;
+        }
+        if (cap && !WaitHeld(xcap::g_giveUpMs))
+        {
+            if (xcap::g_log)
+                xcap::g_log("capture: ResizeBuffers refused - the host still holds a texture");
             return E_FAIL;
         }
         std::lock_guard<std::mutex> l(mu);
@@ -1487,6 +1794,26 @@ public:
         std::lock_guard<std::mutex> g(g_linkMu);
         if (last)
             last->AppPresent(t);
+    }
+
+    // Capture mode: the current chain's feed (null: none, or not a capture chain), and the end of its host calls
+    std::shared_ptr<xcap::Feed> CaptureFeed()
+    {
+        std::lock_guard<std::mutex> g(g_linkMu);
+        return last ? last->CaptureFeed() : nullptr;
+    }
+    void CaptureAbort()
+    {
+        SinkSwapChain* s = nullptr;
+        {
+            std::lock_guard<std::mutex> g(g_linkMu);
+            if (last && last->TryAddRef())
+                s = last;
+        }
+        if (!s)
+            return;
+        s->CaptureAbort();              // outside the lock: it may wait for the host's callback
+        s->Release();
     }
 
     // Frames per application frame for the current sink, if there is one (safe against the library releasing it meanwhile).
